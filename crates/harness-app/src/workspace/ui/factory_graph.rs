@@ -869,8 +869,7 @@ pub(crate) fn stage_box(
 }
 
 /// The `×N` badge of a stage the run attempted `n` times, on the top right
-/// corner of its box `b` (drawn at scale `s`): `text` on `fill`, edged in
-/// the stage's colour `edge`, with `N attempts` in its tooltip. Drawn after
+/// corner of its box `b` (drawn at scale `s`): [`repeat_pill`]. Drawn after
 /// the boxes, over them, since a box clips what it holds.
 pub(crate) fn repeat_badge(
     id: impl Into<SharedString>,
@@ -881,14 +880,30 @@ pub(crate) fn repeat_badge(
     fill: Rgba,
     text: Rgba,
 ) -> Stateful<Div> {
-    let h = 16.0 * s;
-    div()
-        .id(id.into())
+    repeat_pill(id, s, n, edge, fill, text)
         .absolute()
         // Over the corner, a little low, clear of a loop's label above.
         .top(b.top() - px(6.0 * s))
         // Its right edge just past the box's, so it reads as the corner's.
         .left(b.right() - px(BADGE_W * s - 4.0 * s))
+}
+
+/// The `×N` pill of a stage the run attempted `n` times (drawn at scale
+/// `s`): `text` on `fill`, edged in the stage's colour `edge`, with `N
+/// attempts` in its tooltip. On a graph box's corner ([`repeat_badge`]) or
+/// inline in the List view's row.
+pub(crate) fn repeat_pill(
+    id: impl Into<SharedString>,
+    s: f32,
+    n: usize,
+    edge: Rgba,
+    fill: Rgba,
+    text: Rgba,
+) -> Stateful<Div> {
+    let h = 16.0 * s;
+    div()
+        .id(id.into())
+        .flex_none()
         .h(px(h))
         .min_w(px(BADGE_W * s))
         .px(px(4.0 * s))
@@ -904,6 +919,36 @@ pub(crate) fn repeat_badge(
         .text_color(text)
         .tooltip(tip(format!("{n} attempts")))
         .child(format!("×{n}"))
+}
+
+/// The List view's rows, from the run graph's layout `l` (fix stages
+/// tucked): each stage with whether it is tucked under its parent. Main
+/// stages go by column, then row; each tucked stage comes right under its
+/// parent (two under one parent in their row order); a stage on a branch
+/// row comes after the rest of its column, as the graph draws it.
+pub(crate) fn rail_rows(l: &Layout) -> Vec<(String, bool)> {
+    let tucked = |stage: &str| l.tucked.iter().any(|(s, _)| s == stage);
+    let mut main: Vec<&NodePos> = l.nodes.iter().filter(|n| !tucked(&n.stage)).collect();
+    main.sort_by_key(|n| (n.column, n.row));
+    let mut rows = Vec::with_capacity(l.nodes.len());
+    for n in main {
+        rows.push((n.stage.clone(), false));
+        let mut fixes: Vec<&NodePos> = l
+            .nodes
+            .iter()
+            .filter(|f| l.tucked.iter().any(|(s, p)| *s == f.stage && *p == n.stage))
+            .collect();
+        fixes.sort_by_key(|f| f.row);
+        rows.extend(fixes.into_iter().map(|f| (f.stage.clone(), true)));
+    }
+    // A tucked stage whose parent has no node: never from
+    // `tuck_fix_stages`, but listed rather than lost.
+    for n in &l.nodes {
+        if !rows.iter().any(|(s, _)| *s == n.stage) {
+            rows.push((n.stage.clone(), tucked(&n.stage)));
+        }
+    }
+    rows
 }
 
 /// The icon of `kind`, the agent running stage `stage`, for its box, with
@@ -1595,5 +1640,84 @@ mod tests {
         assert!(e.when.is_some());
         let m = e.midpoint();
         assert!(e.points.contains(&m));
+    }
+
+    /// A workflow from `(stage, routes)` pairs, starting at `start`.
+    fn yaml_bp(stages: &[(&str, &[&str])], start: &str) -> Blueprint {
+        let mut y = format!("blueprint:\n  start:\n    to: {start}\n  stages:\n");
+        for (name, to) in stages {
+            y.push_str(&format!("    {name}:\n      prompt: hi\n      to:\n"));
+            for t in *to {
+                y.push_str(&format!("        - stage: {t}\n"));
+            }
+        }
+        Blueprint::parse(&y, &|_| Ok(String::new())).expect("test blueprint parses")
+    }
+
+    fn rows(want: &[(&str, bool)]) -> Vec<(String, bool)> {
+        want.iter().map(|(s, t)| (s.to_string(), *t)).collect()
+    }
+
+    #[test]
+    fn the_rail_lists_ready_pr_with_fix_stages_under_their_parents() {
+        let (_, l) = tucked_ready_pr(false);
+        assert_eq!(
+            rail_rows(&l),
+            rows(&[
+                ("triage", false),
+                ("spec", false),
+                ("plan", false),
+                ("implement", false),
+                ("self_review", false),
+                ("code_review_fixes", true),
+                ("verify", false),
+                ("sync_base", false),
+                ("resolve_conflicts", true),
+                ("create_pr", false),
+                ("monitor_ci", false),
+                ("ci_fixes", true),
+                ("handoff", false),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_rail_puts_a_branch_after_its_column_and_a_fix_under_a_branch() {
+        // a → p, q; p → f, d; q → g, d; f → p; g → q. p and q share a
+        // column, each with its fixer.
+        let bp = yaml_bp(
+            &[
+                ("a", &["p", "q"]),
+                ("p", &["f", "d"]),
+                ("q", &["g", "d"]),
+                ("f", &["p"]),
+                ("g", &["q"]),
+                ("d", &["end"]),
+            ],
+            "a",
+        );
+        let mut l = layout(&bp, &reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        // The graph puts both fixers right under the main row, above q.
+        let row = |stage: &str| l.nodes.iter().find(|n| n.stage == stage).map(|n| (n.column, n.row));
+        assert_eq!(row("q"), Some((1, 3)));
+        // The rail puts each under its own parent.
+        assert_eq!(
+            rail_rows(&l),
+            rows(&[("a", false), ("p", false), ("f", true), ("q", false), ("g", true), ("d", false)])
+        );
+    }
+
+    #[test]
+    fn the_rail_of_an_untucked_layout_goes_by_column_then_row() {
+        // a → b, c; b → d; c → d: c is a branch under b.
+        let bp = yaml_bp(&[("a", &["b", "c"]), ("b", &["d"]), ("c", &["d"]), ("d", &["end"])], "a");
+        let mut l = with_loose_stages(layout(&bp, &reruns_for(&bp, None)), ["gone"]);
+        // Out of order, as a caller may hand it.
+        l.nodes.reverse();
+        assert_eq!(
+            rail_rows(&l),
+            rows(&[("a", false), ("b", false), ("c", false), ("d", false), ("gone", false)])
+        );
     }
 }

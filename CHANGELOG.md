@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Added
 
+- The Factory view's pipeline has a List view: the `Graph | List` switch beside PIPELINE shows the stages as a list on the left with the stage record beside it, so the record gets more room. Click a stage to open it, double-click for its terminal and use ↑/↓ to move between stages. The choice is kept for every run and across restarts; a pane too narrow for the list shows the graph.
 - The Projects icon on the left rail shows how many agents in your projects' main checkouts and plain worktrees need you (amber) or else are working. A collapsed project in the Projects panel shows the same count beside its name. Task worktrees count under Tasks only.
 - The Factories icon on the left rail shows how many runs are working when none need you, in the accent color, as Tasks does.
 - Start scripts can report `disconnected=1` when they lose their connection to the backend: the environment shows Disconnected in amber, without its link, until they report `disconnected=0`. The Environment rail tooltip counts disconnected environments.

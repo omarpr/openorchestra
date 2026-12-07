@@ -481,9 +481,19 @@ pub(crate) struct RunPane {
     /// card and the graph), which scrolls only on a pane too short for it,
     /// the record's least height and the footer.
     pub(super) top_scroll: gpui::ScrollHandle,
-    /// The next frame scrolls the graph to the open stage's box (a run or a
-    /// stage was just chosen), once the graph has been laid out.
-    pub(super) graph_reveal: std::cell::Cell<bool>,
+    /// The next frame scrolls the pipeline to the open stage (a run or a
+    /// stage was just chosen, or the pane changed between Graph and List
+    /// view): the graph to its box, or the List view's rail to its row,
+    /// once the one drawn has been laid out.
+    pub(super) stage_reveal: std::cell::Cell<bool>,
+    /// The List view's rail of stages, which scrolls when they do not fit.
+    pub(super) rail_scroll: gpui::ScrollHandle,
+    /// The rail's rows' focus, by stage, made as they are first drawn: ↑
+    /// and ↓ move it from row to row. Emptied when another run is chosen.
+    pub(super) rail_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    /// The view the pane drew last (Graph or List, after the narrow pane
+    /// fallback): drawing the other one reveals the open stage in it.
+    pub(super) shown_view: std::cell::Cell<Option<StageView>>,
     /// The run header's ⋯ menu is open.
     pub(super) menu_open: bool,
     /// Where the press on the ⋯ button that is being handled landed, so the
@@ -636,7 +646,10 @@ impl RunPane {
             scrolls: std::cell::RefCell::new(HashMap::new()),
             record_scroll: gpui::ScrollHandle::new(),
             top_scroll: gpui::ScrollHandle::new(),
-            graph_reveal: std::cell::Cell::new(true),
+            stage_reveal: std::cell::Cell::new(true),
+            rail_scroll: gpui::ScrollHandle::new(),
+            rail_focus: std::cell::RefCell::new(HashMap::new()),
+            shown_view: std::cell::Cell::new(None),
             menu_open: false,
             menu_press: None,
             mark_done_asking: None,
@@ -740,7 +753,8 @@ impl RunPane {
         self.menu_open = false;
         self.mark_done_asking = None;
         self.scrolls.borrow_mut().clear();
-        self.graph_reveal.set(true);
+        self.rail_focus.borrow_mut().clear();
+        self.stage_reveal.set(true);
     }
 
     /// The scroll of the scroll box with element id `id`
@@ -985,7 +999,7 @@ impl HarnessWorkspace {
                 .and_then(|id| board_entry(board, id))
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            pane.graph_reveal.set(true);
+            pane.stage_reveal.set(true);
             if let Some(answer) = &pane.answer {
                 window.focus(&answer.focus_handle(cx), cx);
             }
@@ -1013,7 +1027,7 @@ impl HarnessWorkspace {
             view.pane.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            view.pane.graph_reveal.set(true);
+            view.pane.stage_reveal.set(true);
             self.sync_factory_tabs(&RunPaneKey::Page, cx);
             cx.notify();
         }
@@ -1556,7 +1570,7 @@ impl HarnessWorkspace {
     pub(super) fn open_factory_stage(&mut self, key: &RunPaneKey, stage: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self.run_pane_mut(key) {
             pane.open_stage = Some(stage.to_string());
-            pane.graph_reveal.set(true);
+            pane.stage_reveal.set(true);
             self.sync_factory_tabs(key, cx);
             cx.notify();
         }
@@ -1870,7 +1884,7 @@ impl HarnessWorkspace {
                 .and_then(|id| board_entry(board, id))
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            pane.graph_reveal.set(true);
+            pane.stage_reveal.set(true);
             if let Some(answer) = &pane.answer {
                 window.focus(&answer.focus_handle(cx), cx);
             }
@@ -1903,7 +1917,7 @@ impl HarnessWorkspace {
             pane.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            pane.graph_reveal.set(true);
+            pane.stage_reveal.set(true);
             self.sync_factory_tabs(&key, cx);
             cx.notify();
         }

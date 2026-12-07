@@ -6,8 +6,8 @@ use ::factory::{Blueprint, Run, RunState, StallCause, layout};
 
 use super::super::*;
 use super::factory_graph::{
-    BoxLook, GraphGeometry, GraphStyle, graph_geometry, hide_untaken_skips, paint_edges, repeat_badge, stage_box,
-    stage_icon, with_loose_stages,
+    BoxLook, GraphGeometry, GraphStyle, graph_geometry, hide_untaken_skips, paint_edges, rail_rows, repeat_badge,
+    repeat_pill, stage_box, stage_icon, with_loose_stages,
 };
 use super::factory_list::{group_color, group_label};
 use super::factory_record::quiet_button;
@@ -203,6 +203,87 @@ pub(super) fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
     }
 }
 
+/// The least pane width ([`HarnessWorkspace::factory_graph_width`]) the
+/// List view takes: below it the pane draws Graph view.
+pub(super) const LIST_MIN_W: f32 = 640.0;
+/// The List view's rail of stages: its width, a row's height, how far a
+/// fix stage's row is indented under its parent's, and a row's state dot.
+const RAIL_W: f32 = 264.0;
+const RAIL_ROW_H: f32 = 32.0;
+const RAIL_TUCK_INDENT: f32 = 24.0;
+const RAIL_DOT: f32 = 14.0;
+
+/// The view a run pane `width` wide draws, for the saved choice `pref`:
+/// Graph when List does not fit ([`LIST_MIN_W`]). The choice is kept for
+/// when the pane widens.
+pub(super) fn shown_stage_view(pref: StageView, width: f32) -> StageView {
+    if width < LIST_MIN_W { StageView::Graph } else { pref }
+}
+
+/// A stage's colours by its state in the run (`mark`), for its graph box
+/// and its row in the List view: its edge (the state colour), its box's
+/// fill and its status line's colour.
+fn stage_colors(mark: StageMark, hx: &HarnessTheme) -> (Rgba, Rgba, Rgba) {
+    match mark {
+        StageMark::Current(tone) => {
+            let c = match tone {
+                CurrentTone::Running => hx.accent,
+                CurrentTone::Waiting => hx.amber,
+                CurrentTone::Failed => hx.red,
+            };
+            (c, tint(c, 0.14), c)
+        }
+        StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
+        StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
+    }
+}
+
+/// The agent that runs `stage` of `bp` in a task whose agent is
+/// `task_kind`; none for the app's own (foreman) stages.
+fn stage_agent(bp: &Blueprint, stage: &str, task_kind: Option<&AgentKind>) -> Option<AgentKind> {
+    let foreman = bp.stage(stage).is_some_and(|st| bp.is_foreman(st));
+    task_kind
+        .filter(|_| !foreman)
+        .map(|task_kind| stage_agent_named(bp, stage, task_kind))
+}
+
+/// A stage's box or row label for assistive tech: `implement stage,
+/// Claude Code`, or `triage stage` for one the app runs.
+fn stage_aria(stage: &str, kind: Option<&AgentKind>) -> String {
+    match kind {
+        Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
+        None => format!("{stage} stage"),
+    }
+}
+
+/// A stage's tooltip on its box and its row: the name and status line
+/// whole (the box may cut them), what the stage does, and for an agent's
+/// stage (`agent`) that a double-click goes to its terminal.
+pub(super) fn stage_tip(bp: &Blueprint, stage: &str, status: Option<&str>, agent: bool) -> String {
+    let head = match status {
+        Some(line) => format!("{stage}\n{line}"),
+        None => stage.to_string(),
+    };
+    let about = match stage_about(bp, stage) {
+        Some(text) => format!("{head}\n\n{text}"),
+        None => head,
+    };
+    if agent {
+        format!("{about}\nDouble-click to open its terminal.")
+    } else {
+        about
+    }
+}
+
+/// The stage `step` rows on from `from` in the rail's row order (`order`):
+/// ↑ (`down` false) and ↓ (true). None past either end, or when `from` is
+/// not a row.
+pub(super) fn rail_step<'a>(order: &'a [String], from: &str, down: bool) -> Option<&'a String> {
+    let at = order.iter().position(|s| s == from)?;
+    let to = if down { at.checked_add(1)? } else { at.checked_sub(1)? };
+    order.get(to)
+}
+
 impl HarnessWorkspace {
     pub(super) fn render_factory_empty(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let blocked = start_run_blocked(!self.data.repos.is_empty());
@@ -316,20 +397,51 @@ impl HarnessWorkspace {
         if !pane.show_skip_routes {
             hide_untaken_skips(&mut l, &path);
         }
-        // Full size always: a graph wider than its pane scrolls sideways.
-        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(key, window)), GraphStyle::RUN, |edge| {
-            run_edge_label(bp, Some(&e.run), &l.tucked, edge)
-        });
+        let width = self.factory_graph_width(key, window);
+        let list_fits = width >= LIST_MIN_W;
+        let view = shown_stage_view(self.prefs.factory_stage_view, width);
+        // Drawn in the other view than last frame (switched, or the pane
+        // grew past or shrank under the List view's least width): reveal
+        // the open stage in it.
+        if pane.shown_view.replace(Some(view)) != Some(view) {
+            pane.stage_reveal.set(true);
+        }
         // The open stage's controls, while the run waits on it: pinned
         // under the record so they are on screen however long the review
         // and the attempts above them are.
         let footer = self.render_factory_footer(pane, key, e, hx, cx);
         let has_footer = footer.is_some();
         let header = self.render_factory_header(pane, key, e, note, hx, cx);
+        let mut top_items = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(header)
+            // Near the top, so the owner sees it whatever the record shows.
+            .children(self.render_skill_card(pane, key, e, hx, cx))
+            .children(self.render_mark_done_question(pane, key, e, hx, cx));
+        let rail = match view {
+            StageView::Graph => {
+                // Full size always: a graph wider than its pane scrolls
+                // sideways.
+                let geom = graph_geometry(&l, &path, px(width), GraphStyle::RUN, |edge| {
+                    run_edge_label(bp, Some(&e.run), &l.tucked, edge)
+                });
+                let content = geom.size().width + px(2.0 * GRAPH_PAD);
+                top_items = top_items
+                    .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), list_fits, hx, cx))
+                    .children(
+                        (content > px(width + 2.0 * GRAPH_PAD))
+                            .then(|| graph_scroll_bar(&pane.graph_scroll, content, hx)),
+                    );
+                None
+            }
+            StageView::List => Some(self.render_stage_rail(pane, key, e, bp, &l, task_kind.as_ref(), hx, cx)),
+        };
         // The graph is scrolled to the open stage once its pane has a width
         // (see `render_factory_graph`); on the view's first frame it has
-        // none yet, so ask for the next one.
-        if pane.graph_reveal.get() {
+        // none yet, so ask for the next one. The rail reveals at once.
+        if pane.stage_reveal.get() {
             window.request_animation_frame();
         }
         // Height gives way in this order: the record down to its least,
@@ -343,78 +455,89 @@ impl HarnessWorkspace {
             .flex_shrink_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .child(header)
-                    // Near the top, so the owner sees it whatever the record shows.
-                    .children(self.render_skill_card(pane, key, e, hx, cx))
-                    .children(self.render_mark_done_question(pane, key, e, hx, cx))
-                    .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), hx, cx))
-                    .children(
-                        (geom.size().width + px(2.0 * GRAPH_PAD)
-                            > px(self.factory_graph_width(key, window) + 2.0 * GRAPH_PAD))
-                        .then(|| graph_scroll_bar(&pane.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
-                    ),
-            );
-        div()
+            .child(top_items);
+        let record = div()
+            .id("factory-record")
+            .track_scroll(&pane.record_scroll)
             .flex()
             .flex_col()
-            .size_full()
-            .min_h_0()
-            .child(top)
-            .child(
-                div()
-                    .id("factory-record")
-                    .track_scroll(&pane.record_scroll)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(RECORD_MIN_H))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(hx.border)
-                    .child(self.render_factory_record(
-                        pane,
-                        key,
-                        e,
-                        bp,
-                        task_kind.as_ref(),
-                        super::factory_record::panel_max_h(
-                            Some(f32::from(pane.record_scroll.bounds().size.height)),
-                            f32::from(window.viewport_size().height),
-                        ),
-                        hx,
-                        cx,
-                    ))
-                    // Without a footer the record's last attempt can sit at
-                    // the bottom right, where the conductor stands by
-                    // default: leave room to scroll it up above him.
-                    .when(!has_footer, |d| {
-                        d.child(
+            .flex_1()
+            .min_h(px(RECORD_MIN_H))
+            .overflow_y_scroll()
+            // In List view the header's own rule is above it.
+            .when(rail.is_none(), |d| d.border_t_1().border_color(hx.border))
+            .child(self.render_factory_record(
+                pane,
+                key,
+                e,
+                bp,
+                task_kind.as_ref(),
+                super::factory_record::panel_max_h(
+                    Some(f32::from(pane.record_scroll.bounds().size.height)),
+                    f32::from(window.viewport_size().height),
+                ),
+                hx,
+                cx,
+            ))
+            // Without a footer the record's last attempt can sit at
+            // the bottom right, where the conductor stands by
+            // default: leave room to scroll it up above him.
+            .when(!has_footer, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .h(px(self.conductor_scroll_clearance(window))),
+                )
+            });
+        let footer = footer.map(|controls| {
+            // It cannot scroll out from under the conductor, so it
+            // leaves him room on its right while he stands on it.
+            let clearance = self.conductor_footer_clearance(window);
+            div()
+                .id("factory-footer")
+                .flex_none()
+                .border_t_1()
+                .border_color(hx.border)
+                .bg(hx.bg0)
+                .p_3()
+                .pr(px(clearance.max(12.0)))
+                .child(controls)
+        });
+        let page = div().flex().flex_col().size_full().min_h_0().child(top);
+        match rail {
+            None => page.child(record).children(footer).into_any_element(),
+            // The rail on the left, the record and the footer under it on
+            // the right. The row's least height is the record's least and
+            // the footer's, so the block above gives way first. The record
+            // sits in a box that does not scroll: a scroll box's least
+            // height does not count toward its column's (taffy), a plain
+            // one's does.
+            Some(rail) => page
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(rail)
+                        .child(
                             div()
-                                .flex_shrink_0()
-                                .h(px(self.conductor_scroll_clearance(window))),
-                        )
-                    }),
-            )
-            .children(footer.map(|controls| {
-                // It cannot scroll out from under the conductor, so it
-                // leaves him room on its right while he stands on it.
-                let clearance = self.conductor_footer_clearance(window);
-                div()
-                    .id("factory-footer")
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(hx.border)
-                    .bg(hx.bg0)
-                    .p_3()
-                    .pr(px(clearance.max(12.0)))
-                    .child(controls)
-            }))
-            .into_any_element()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h(px(RECORD_MIN_H))
+                                        .child(record),
+                                )
+                                .children(footer),
+                        ),
+                )
+                .into_any_element(),
+        }
     }
 
     /// The chosen run's header: its task name with its colour and a pill of
@@ -980,18 +1103,19 @@ impl HarnessWorkspace {
         bp: &Blueprint,
         geom: &GraphGeometry,
         task_kind: Option<&AgentKind>,
+        list_fits: bool,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = geom.scale();
         let size = geom.size();
-        if pane.graph_reveal.get() {
+        if pane.stage_reveal.get() {
             let open = pane.open_stage.as_deref();
             let open_box = geom.boxes.iter().find(|(stage, _)| Some(stage.as_str()) == open);
             let pane_w = pane.graph_scroll.bounds().size.width;
             // Not laid out yet: the next frame tries again.
             if pane_w > px(0.0) {
-                pane.graph_reveal.set(false);
+                pane.stage_reveal.set(false);
                 if let Some((_, b)) = open_box {
                     let offset = pane.graph_scroll.offset();
                     let content = size.width + px(2.0 * GRAPH_PAD);
@@ -1080,30 +1204,13 @@ impl HarnessWorkspace {
         let mut badges = Vec::new();
         let boxes: Vec<_> = geom.boxes.iter().map(|(stage, b)| {
             let mark = stage_mark(&e.run, stage);
-            let (edge, fill, status_color) = match mark {
-                StageMark::Current(tone) => {
-                    let c = match tone {
-                        CurrentTone::Running => hx.accent,
-                        CurrentTone::Waiting => hx.amber,
-                        CurrentTone::Failed => hx.red,
-                    };
-                    (c, tint(c, 0.14), c)
-                }
-                StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
-                StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
-            };
+            let (edge, fill, status_color) = stage_colors(mark, hx);
             // An agent stage wears its own agent's icon, as its tab does,
             // with the agent's name in the tooltip; the app's own stages,
             // none.
-            let foreman = bp.stage(stage).is_some_and(|st| bp.is_foreman(st));
-            let kind = task_kind
-                .filter(|_| !foreman)
-                .map(|task_kind| stage_agent_named(bp, stage, task_kind));
+            let kind = stage_agent(bp, stage, task_kind);
             let icon = kind.as_ref().map(|kind| stage_icon("factory", stage, kind, s));
-            let aria = match &kind {
-                Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
-                None => format!("{stage} stage"),
-            };
+            let aria = stage_aria(stage, kind.as_ref());
             // A stage run more than once wears a `×N` badge, edged in its
             // state's colour.
             let attempts = stage_attempts(&e.run, stage);
@@ -1118,22 +1225,8 @@ impl HarnessWorkspace {
                     hx.tx1,
                 ));
             }
-            // The tooltip starts with the name and status line whole (the
-            // box may cut them), and an agent stage's also says a
-            // double-click goes to its terminal.
             let status = stage_status(&e.run, stage, now_secs());
-            let head = match &status {
-                Some(line) => format!("{stage}\n{line}"),
-                None => stage.clone(),
-            };
-            let about = match stage_about(bp, stage) {
-                Some(text) => format!("{head}\n\n{text}"),
-                None => head,
-            };
-            let about = match &kind {
-                Some(_) => format!("{about}\nDouble-click to open its terminal."),
-                None => about,
-            };
+            let about = stage_tip(bp, stage, status.as_deref(), kind.is_some());
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
@@ -1194,8 +1287,8 @@ impl HarnessWorkspace {
                     }
                 }))
         }).collect();
-        // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
-        // did not take.
+        // `PIPELINE · 4 OF 5`, then the toggle for the skip routes the run
+        // did not take and the Graph | List switch.
         let skips = pane.show_skip_routes;
         let heading = div()
             .flex()
@@ -1212,17 +1305,25 @@ impl HarnessWorkspace {
                     .child(pipeline_label(bp, &e.run)),
             )
             .child(
-                quiet_button("factory-skip-routes", "Show skip routes", true, skips, hx)
-                    .aria_toggled(toggled(skips))
-                    .on_click(cx.listener({
-                        let key = key.clone();
-                        move |ws, _, _, cx| {
-                            if let Some(pane) = ws.run_pane_mut(&key) {
-                                pane.show_skip_routes = !pane.show_skip_routes;
-                                cx.notify();
-                            }
-                        }
-                    })),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        quiet_button("factory-skip-routes", "Show skip routes", true, skips, hx)
+                            .aria_toggled(toggled(skips))
+                            .on_click(cx.listener({
+                                let key = key.clone();
+                                move |ws, _, _, cx| {
+                                    if let Some(pane) = ws.run_pane_mut(&key) {
+                                        pane.show_skip_routes = !pane.show_skip_routes;
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                    .child(self.render_stage_view_switch(StageView::Graph, list_fits, hx, cx)),
             );
         div()
             .flex()
@@ -1252,5 +1353,332 @@ impl HarnessWorkspace {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The `Graph | List` switch, in the PIPELINE heading of the view
+    /// `shown`. The choice is app-wide and saved. On a pane too narrow for
+    /// List (`list_fits` false) List is disabled and Graph shows, the saved
+    /// choice kept.
+    fn render_stage_view_switch(
+        &self,
+        shown: StageView,
+        list_fits: bool,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_0p5()
+            .p(px(1.0))
+            .rounded_md()
+            .bg(hx.surface);
+        for (view, label) in [(StageView::Graph, "Graph"), (StageView::List, "List")] {
+            let selected = shown == view;
+            let disabled = view == StageView::List && !list_fits;
+            let tooltip = match view {
+                StageView::List if disabled => Some("Needs a wider pane"),
+                StageView::List => Some("Show the stages as a list beside the record"),
+                StageView::Graph => None,
+            };
+            let (hover, text) = (hx.surface_hover, hx.tx0);
+            row = row.child(
+                div()
+                    .id(gpui::SharedString::from(format!("factory-stage-view-{}", label.to_lowercase())))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_toggled(toggled(selected))
+                    .flex()
+                    .items_center()
+                    .h(px(18.0))
+                    .px_1p5()
+                    .rounded_md()
+                    .text_xs()
+                    .when(selected, |d| d.bg(hx.surface2).text_color(hx.tx0))
+                    .when(disabled, |d| d.text_color(hx.tx2))
+                    // The segment shown is a no-op: a click on Graph while
+                    // the pane is too narrow keeps List saved.
+                    .when(!selected && !disabled, |d| {
+                        d.text_color(hx.tx1)
+                            .cursor_pointer()
+                            .hover(move |h| h.bg(hover).text_color(text))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                cx.stop_propagation();
+                                if ws.prefs.factory_stage_view != view {
+                                    ws.prefs.factory_stage_view = view;
+                                    ws.save_prefs(cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .when_some(tooltip, |d, t| d.tooltip(tip(t)))
+                    .child(label),
+            );
+        }
+        row
+    }
+
+    /// The List view's rail: `PIPELINE · 4 OF 5` and the switch, then a
+    /// row per stage of layout `l` (fix stages tucked) in [`rail_rows`]'
+    /// order, each with its state dot, name, `×N` badge and status line.
+    /// Rows open their stage on a click and its terminal on a double-click
+    /// as the graph's boxes do, and ↑ and ↓ open the stage above or below
+    /// the focused row and move the focus with it. Scrolled to the open
+    /// stage when it was just chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn render_stage_rail(
+        &self,
+        pane: &RunPane,
+        key: &RunPaneKey,
+        e: &BoardEntry,
+        bp: &Blueprint,
+        l: &::factory::Layout,
+        task_kind: Option<&AgentKind>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = rail_rows(l);
+        let open = pane.open_stage.as_deref();
+        // Scrolled this frame, with this frame's row bounds: nothing to wait
+        // for, unlike the graph.
+        if pane.stage_reveal.replace(false)
+            && let Some(ix) = rows.iter().position(|(stage, _)| Some(stage.as_str()) == open)
+        {
+            pane.rail_scroll.scroll_to_item(ix);
+        }
+        let now = now_secs();
+        let breath = border_breath_opacity(self.anim_secs());
+        let items: Vec<AnyElement> = rows
+            .iter()
+            .map(|(stage, tucked)| {
+                let mark = stage_mark(&e.run, stage);
+                let (edge, _, status_color) = stage_colors(mark, hx);
+                let kind = stage_agent(bp, stage, task_kind);
+                let status = stage_status(&e.run, stage, now);
+                let about = stage_tip(bp, stage, status.as_deref(), kind.is_some());
+                let is_open = open == Some(stage.as_str());
+                let waiting = mark == StageMark::Current(CurrentTone::Waiting);
+                // Paused breathes too, as its box does.
+                let breathing = mark == StageMark::Current(CurrentTone::Running);
+                let focus = pane
+                    .rail_focus
+                    .borrow_mut()
+                    .entry(stage.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone();
+                let dot = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(RAIL_DOT))
+                    .rounded_full();
+                let dot = match mark {
+                    StageMark::NotReached => dot.border_1().border_color(edge),
+                    StageMark::Visited => dot
+                        .bg(edge)
+                        .text_size(px(10.0))
+                        .line_height(px(RAIL_DOT))
+                        .text_color(hx.bg0)
+                        .child("✓"),
+                    StageMark::Current(_) => dot.bg(edge).when(breathing, |d| {
+                        d.shadow(vec![gpui::BoxShadow {
+                            color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
+                            offset: gpui::point(px(0.0), px(0.0)),
+                            blur_radius: px(8.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }])
+                    }),
+                };
+                let attempts = stage_attempts(&e.run, stage);
+                let badge = (attempts > 1).then(|| {
+                    repeat_pill(format!("factory-rail-badge-{stage}"), 1.0, attempts, edge, hx.surface, hx.tx1)
+                });
+                let status_color = if mark == StageMark::Visited { hx.tx2 } else { status_color };
+                let click = stage.clone();
+                let click_key = key.clone();
+                let hover = hx.surface_hover;
+                div()
+                    .id(gpui::SharedString::from(format!("factory-rail-{stage}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(stage_aria(stage, kind.as_ref()))
+                    .aria_selected(is_open)
+                    .track_focus(&focus)
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(RAIL_ROW_H))
+                    .pl(px(12.0 + if *tucked { RAIL_TUCK_INDENT } else { 0.0 }))
+                    .pr_3()
+                    .cursor_pointer()
+                    .when(waiting, |d| d.bg(tint(hx.amber, 0.08)))
+                    .when(is_open, |d| d.bg(hx.surface))
+                    .when(!is_open, |d| d.hover(move |h| h.bg(hover)))
+                    .focus_visible(move |d| d.bg(hover))
+                    // The open row's bar on its left edge.
+                    .when(is_open, |d| {
+                        d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.0)).bg(hx.tx0))
+                    })
+                    .when(*tucked, |d| {
+                        d.child(div().flex_none().text_size(px(12.0)).text_color(hx.tx2).child("↻"))
+                    })
+                    .child(dot)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(if mark == StageMark::NotReached { hx.tx2 } else { hx.tx0 })
+                            .child(stage.clone()),
+                    )
+                    .children(badge)
+                    .children(status.map(|line| {
+                        div()
+                            .flex_none()
+                            .ml_auto()
+                            .pl_2()
+                            .text_size(px(11.0))
+                            .text_color(status_color)
+                            .child(line)
+                    }))
+                    .tooltip(tip(about))
+                    .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            ws.open_factory_stage_terminal(&click_key, &click, window, cx);
+                        } else {
+                            ws.open_factory_stage(&click_key, &click, cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let order: Vec<String> = rows.into_iter().map(|(stage, _)| stage).collect();
+        let step_key = key.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(RAIL_W))
+            .min_h_0()
+            .bg(hx.bg1)
+            .border_r_1()
+            .border_color(hx.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .pt_2()
+                    .pb_1p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx2)
+                            .child(pipeline_label(bp, &e.run)),
+                    )
+                    // List shows only where it fits.
+                    .child(self.render_stage_view_switch(StageView::List, true, hx, cx)),
+            )
+            .child(
+                div()
+                    .id("factory-rail")
+                    .role(gpui::Role::List)
+                    .aria_label("Stages")
+                    .track_scroll(&pane.rail_scroll)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb_2()
+                    // ↑ and ↓ from a focused row open the stage above or
+                    // below it, as the Review panel's file list does, and
+                    // take the focus there.
+                    .on_key_down(cx.listener(move |ws, ev: &gpui::KeyDownEvent, window, cx| {
+                        let k = &ev.keystroke;
+                        let down = match k.key.as_str() {
+                            "down" => true,
+                            "up" => false,
+                            _ => return,
+                        };
+                        if k.modifiers.modified() {
+                            return;
+                        }
+                        let Some(pane) = ws.run_pane(&step_key) else {
+                            return;
+                        };
+                        let focused = pane
+                            .rail_focus
+                            .borrow()
+                            .iter()
+                            .find(|(_, f)| f.is_focused(window))
+                            .map(|(stage, _)| stage.clone());
+                        let Some(from) = focused else {
+                            return;
+                        };
+                        cx.stop_propagation();
+                        let Some(to) = rail_step(&order, &from, down).cloned() else {
+                            return;
+                        };
+                        let next = pane.rail_focus.borrow().get(&to).cloned();
+                        ws.open_factory_stage(&step_key, &to, cx);
+                        if let Some(next) = next {
+                            window.focus(&next, cx);
+                        }
+                    }))
+                    .children(items),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_under_the_least_width_draws_graph_and_keeps_the_choice() {
+        assert_eq!(shown_stage_view(StageView::List, LIST_MIN_W), StageView::List);
+        assert_eq!(shown_stage_view(StageView::List, 1200.0), StageView::List);
+        assert_eq!(shown_stage_view(StageView::List, LIST_MIN_W - 1.0), StageView::Graph);
+        assert_eq!(shown_stage_view(StageView::Graph, 1200.0), StageView::Graph);
+        assert_eq!(shown_stage_view(StageView::Graph, 300.0), StageView::Graph);
+    }
+
+    #[test]
+    fn up_and_down_step_through_the_rail_and_stop_at_its_ends() {
+        let order: Vec<String> = ["triage", "self_review", "code_review_fixes", "verify"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let step = |from: &str, down: bool| rail_step(&order, from, down).map(String::as_str);
+        assert_eq!(step("self_review", true), Some("code_review_fixes"));
+        assert_eq!(step("code_review_fixes", true), Some("verify"));
+        assert_eq!(step("code_review_fixes", false), Some("self_review"));
+        assert_eq!(step("triage", false), None);
+        assert_eq!(step("verify", true), None);
+        assert_eq!(step("gone", true), None);
+    }
+
+    #[test]
+    fn a_stage_tooltip_starts_with_its_name_and_status() {
+        let bp = Blueprint::builtin();
+        let about = stage_about(&bp, "triage").expect("the built-in triage has its text");
+        assert_eq!(
+            stage_tip(&bp, "triage", Some("8m"), true),
+            format!("triage\n8m\n\n{about}\nDouble-click to open its terminal.")
+        );
+        assert_eq!(stage_tip(&bp, "triage", None, false), format!("triage\n\n{about}"));
+        assert_eq!(stage_tip(&bp, "nowhere", None, false), "nowhere");
     }
 }

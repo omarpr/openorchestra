@@ -85,6 +85,29 @@ impl DiffView {
     }
 }
 
+/// How a Factory run pane draws its pipeline: the graph above the record,
+/// or a list of the stages in a rail beside it (the PIPELINE heading's
+/// `Graph | List` switch). One choice for every run pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StageView {
+    #[default]
+    Graph,
+    List,
+}
+
+impl StageView {
+    /// Reads `prefs.json`'s value leniently: a view this build doesn't know
+    /// (a newer build's) is Graph, rather than failing the whole prefs file.
+    pub(crate) fn deserialize_lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::Deserialize as _;
+        Ok(serde_json::Value::deserialize(d)
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Prefs {
@@ -165,6 +188,11 @@ pub(crate) struct Prefs {
     /// then, when it counts from the app's start.
     #[serde(default)]
     pub(crate) factory_last_seen: Option<u64>,
+    /// How run panes draw their pipeline: Graph, or List (the stages in a
+    /// rail beside the record). Absent or unknown → Graph; older builds
+    /// ignore it.
+    #[serde(default, deserialize_with = "StageView::deserialize_lenient")]
+    pub(crate) factory_stage_view: StageView,
     /// Show gitignored files in the Files tree and in the ⌘P file finder.
     /// On by default: agents routinely write build output, generated code and
     /// local env files that are ignored, and a tree that hides them makes the
@@ -325,6 +353,7 @@ impl Default for Prefs {
             factory_keep_awake: true,
             linear_label: default_linear_label(),
             factory_last_seen: None,
+            factory_stage_view: StageView::Graph,
             show_ignored_files: true,
             shortcuts: Default::default(),
             collapsed: Default::default(),
@@ -654,7 +683,7 @@ mod collapsed_prefs_tests {
 
 #[cfg(test)]
 mod links_pref_tests {
-    use super::Prefs;
+    use super::{Prefs, StageView, load_prefs, save_prefs_to};
     use crate::browser_pane::InspectorPlacement;
 
     #[test]
@@ -712,6 +741,27 @@ mod links_pref_tests {
         let p: Prefs = serde_json::from_value(old).unwrap();
         assert!(p.factory_keep_awake);
         assert_eq!(p.factory_last_seen, None);
+    }
+
+    #[test]
+    fn the_factory_stage_view_is_graph_for_old_files_and_list_round_trips() {
+        assert_eq!(Prefs::default().factory_stage_view, StageView::Graph);
+        // A prefs.json written before the switch existed.
+        let mut old = serde_json::to_value(Prefs::default()).unwrap();
+        old.as_object_mut().unwrap().remove("factory_stage_view");
+        let p: Prefs = serde_json::from_value(old).unwrap();
+        assert_eq!(p.factory_stage_view, StageView::Graph);
+        // List stays List across a save and a load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        save_prefs_to(&path, &Prefs { factory_stage_view: StageView::List, ..Prefs::default() });
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""factory_stage_view": "list""#));
+        assert_eq!(load_prefs(&path).factory_stage_view, StageView::List);
+        // A view this build doesn't know is Graph, and the rest still loads.
+        std::fs::write(&path, r#"{"factory_stage_view": "board", "sidebar_width": 300}"#).unwrap();
+        let back = load_prefs(&path);
+        assert_eq!(back.factory_stage_view, StageView::Graph);
+        assert_eq!(back.sidebar_width, 300.0);
     }
 
     #[test]
