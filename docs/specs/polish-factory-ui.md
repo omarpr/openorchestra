@@ -271,9 +271,9 @@ conductor clearance.
   route into a tucked stage from elsewhere ends at its right side.
 - `stage_box` gains an optional `×N` badge and an optional status line
   (`None` for not reached), with name and status cut with an ellipsis.
-- Tests: Ready PR at 1232 px fits at scale 1.0 with no edge crossing a box
-  or a label; a narrower width keeps scale 1.0 and is wider than the
-  width; every existing Workflows geometry test passes unchanged.
+- Tests: Ready PR at 1260 px (a 1280 px pane) fits at scale 1.0 with no
+  edge crossing a box or a label; a narrower width keeps scale 1.0 and is
+  wider than the width; every existing Workflows geometry test passes unchanged.
 
 **`ui/factory_run_render.rs`**
 

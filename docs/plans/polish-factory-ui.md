@@ -91,9 +91,9 @@ pill, boxes are 108 × 40, done boxes show only their time and repeats get a
     `GraphStyle { min_scale: 0.8, ..WORKFLOW }`, `a_narrow_graph_stops_
     shrinking_at_0_8` keeps testing the floor through that style and
     `a_floor_of_1_0_keeps_full_size_boxes_and_scrolls` uses `WORKFLOW`. New
-    tests with `RUN` on the tucked Ready PR layout: at 1232 px it fits at
-    scale 1.0 with no route crossing a box or a pill; at 900 px it stays at
-    1.0 and is wider than the pane; fix-loop pills sit right of their loops;
+    tests with `RUN` on the tucked Ready PR layout: at 1260 px (a 1280 px
+    pane) it fits at scale 1.0 with no route crossing a box or a pill; at
+    900 px it stays at 1.0 and is wider than the pane; fix-loop pills sit right of their loops;
     tucked boxes are 140 px wide when their right cell is empty; the verify
     → code_review_fixes route ends on that box's right side.
 - `crates/harness-app/src/workspace/ui/factory_run_render.rs`:
