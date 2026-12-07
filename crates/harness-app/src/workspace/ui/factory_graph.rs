@@ -202,6 +202,17 @@ pub(crate) fn graph_geometry(
         if cell(&e.from).is_none() || cell(&e.to).is_none() {
             continue;
         }
+        // A second route between the same two stages (another `when`)
+        // would take the first one's path and hide it: it is drawn as the
+        // first, whose `when` reads both. One with no `when` always applies.
+        if let Some(same) = planned.iter_mut().find(|q| q.from == e.from && q.to == e.to) {
+            same.when = match (same.when.take(), &e.when) {
+                (Some(first), Some(next)) if first != *next => Some(format!("{first} or {next}")),
+                (Some(first), Some(_)) => Some(first),
+                _ => None,
+            };
+            continue;
+        }
         planned.push(Planned {
             from: e.from.clone(),
             to: e.to.clone(),
@@ -1805,5 +1816,17 @@ mod tests {
             edge(&g, "v", "f");
             assert_clear(&g, &format!("at {width:?}"));
         }
+    }
+
+    #[test]
+    fn two_routes_between_the_same_stages_are_one_with_both_conditions() {
+        let y = "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt: hi\n      to:\n        - stage: p\n    p:\n      prompt: hi\n      to:\n        - stage: f\n        - stage: e\n    f:\n      prompt: hi\n      to:\n        - stage: p\n          when: tests fail\n        - stage: p\n          when: lint fails\n    e:\n      prompt: hi\n      to: end\n";
+        let bp = Blueprint::parse(y, &|_| Ok(String::new())).expect("test blueprint parses");
+        let mut l = layout(&bp, &reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        let g = run_geometry(&bp, &l, &[], px(900.0));
+        let back: Vec<&EdgePath> = g.edges.iter().filter(|e| e.from == "f" && e.to == "p").collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].when.as_deref(), Some("tests fail or lint fails"));
     }
 }
