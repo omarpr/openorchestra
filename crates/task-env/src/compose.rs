@@ -140,7 +140,16 @@ pub fn plan(worktree: &Path) -> Result<ComposePlan, PlanError> {
         .copied()
         .zip(texts.iter().map(String::as_str))
         .collect();
-    let analysis = analyze(&files)?;
+    // Compose on the machine fills variables from the root .env when it is
+    // sent: a port target must come out the same here.
+    let env = if worktree.join(".env").is_file() && !ignored(".env") {
+        std::fs::read_to_string(worktree.join(".env"))
+            .map(|text| sent_env(&text))
+            .unwrap_or_default()
+    } else {
+        SentEnv::new()
+    };
+    let analysis = analyze_in(&files, &env)?;
     let mut notes = skipped;
     notes.extend(warnings(worktree, main, &analysis));
     Ok(ComposePlan {
@@ -214,9 +223,16 @@ fn valid_service_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Read the files (`(name, text)`, the compose file first) into the link,
-/// the override and what the warnings need.
+/// [`analyze_in`] with no `.env` sent.
+#[cfg(test)]
 fn analyze(files: &[(&str, &str)]) -> Result<Analysis, PlanError> {
+    analyze_in(files, &[])
+}
+
+/// Read the files (`(name, text)`, the compose file first) into the link,
+/// the override and what the warnings need. `env` is the sent root `.env`,
+/// which port targets are filled from.
+fn analyze_in(files: &[(&str, &str)], env: &[EnvValue]) -> Result<Analysis, PlanError> {
     let main = files.first().map(|(n, _)| *n).unwrap_or("compose.yaml");
     let mut services: Vec<Service> = Vec::new();
     let mut env_files: Vec<EnvFileRef> = Vec::new();
@@ -259,7 +275,7 @@ fn analyze(files: &[(&str, &str)]) -> Result<Analysis, PlanError> {
                 .map(|(_, v)| v.as_str());
             (
                 s.name.clone(),
-                label_port(&s.name, value.unwrap_or_default())?,
+                label_port(&s.name, value.unwrap_or_default(), env)?,
             )
         }
         [] => {
@@ -267,7 +283,7 @@ fn analyze(files: &[(&str, &str)]) -> Result<Analysis, PlanError> {
                 services.iter().filter(|s| !s.ports.is_empty()).collect();
             publishing.sort_by(|a, b| a.name.cmp(&b.name));
             match publishing.as_slice() {
-                [s] => (s.name.clone(), container_port(&s.name, &s.ports[0])?),
+                [s] => (s.name.clone(), container_port(&s.name, &s.ports[0], env)?),
                 [] => {
                     return Err(PlanError::Invalid(format!(
                         "no service in {main} publishes a port. Add the label {LINK_LABEL} to the one to link."
@@ -458,11 +474,112 @@ fn override_yaml(reset: &[&str], service: &str, target: u16) -> String {
 /// Where an unresolved interpolation stood in [`interpolate`]'s output.
 const HOLE: char = '\u{1}';
 
-/// `s` with compose's interpolation applied as far as it can be without
-/// the environment: `$$` is `$`, `${VAR:-d}` and `${VAR-d}` are `d`. Every
-/// other `${...}` or `$VAR` is replaced by one [`HOLE`] and listed, in
-/// order.
+/// One variable of a sent `.env`: its value, or `None` when openOrchestra
+/// cannot read it (it interpolates, or a quote is not closed).
+type EnvValue = (String, Option<String>);
+type SentEnv = Vec<EnvValue>;
+
+/// The variables of a `.env` as compose reads it: `KEY=value` lines,
+/// `export ` allowed, `#` comments (after a space in an unquoted value),
+/// single quotes literal, double quotes with `\` escapes. A later line
+/// wins.
+fn sent_env(text: &str) -> SentEnv {
+    let mut env = SentEnv::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim_start();
+        let read = match value.chars().next() {
+            Some(q @ ('\'' | '"')) => {
+                let rest = &value[1..];
+                let read = if q == '\'' {
+                    rest.find('\'').map(|end| rest[..end].to_string())
+                } else {
+                    double_quoted(rest)
+                };
+                // A value that goes on over more lines: skip them.
+                if !closes(rest, q) {
+                    for more in lines.by_ref() {
+                        if more.contains(q) {
+                            break;
+                        }
+                    }
+                }
+                read
+            }
+            _ => {
+                let v = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
+                (!v.contains('$')).then(|| v.to_string())
+            }
+        };
+        env.push((key.to_string(), read));
+    }
+    env
+}
+
+/// Whether `rest` (after an opening `q`) has its closing quote.
+fn closes(rest: &str, q: char) -> bool {
+    let mut escaped = false;
+    for c in rest.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if q == '"' => escaped = true,
+            c if c == q => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A double-quoted value after its opening quote: `None` when it is not
+/// closed on this line or interpolates.
+fn double_quoted(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '$' => return None,
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// `name` in `env`: `None` when unset, `Some(None)` when unreadable.
+fn lookup<'a>(env: &'a [EnvValue], name: &str) -> Option<Option<&'a str>> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_deref())
+}
+
+/// [`interpolate_in`] with no `.env` sent.
 fn interpolate(s: &str) -> (String, Vec<String>) {
+    interpolate_in(s, &[])
+}
+
+/// `s` with compose's interpolation applied as far as it can be from the
+/// sent `.env` alone: `$$` is `$`; `${VAR}` and `$VAR` are its value;
+/// `${VAR:-d}` is the value unless it is unset or empty, `${VAR-d}` unless
+/// it is unset, else `d`. Every other `${...}` or `$VAR` is replaced by
+/// one [`HOLE`] and listed, in order.
+fn interpolate_in(s: &str, env: &[EnvValue]) -> (String, Vec<String>) {
     let mut out = String::new();
     let mut unresolved = Vec::new();
     let mut rest = s;
@@ -488,8 +605,8 @@ fn interpolate(s: &str) -> (String, Vec<String>) {
                 return (out, unresolved);
             };
             let body = &inner[..end];
-            match default_of(body) {
-                Some(default) => out.push_str(default),
+            match resolve(body, env) {
+                Some(text) => out.push_str(text),
                 None => {
                     out.push(HOLE);
                     unresolved.push(format!("${{{body}}}"));
@@ -505,6 +622,8 @@ fn interpolate(s: &str) -> (String, Vec<String>) {
                 .map_or(after.len(), |(i, _)| i);
             if len == 0 {
                 out.push('$');
+            } else if let Some(Some(value)) = lookup(env, &after[..len]) {
+                out.push_str(value);
             } else {
                 out.push(HOLE);
                 unresolved.push(format!("${}", &after[..len]));
@@ -525,8 +644,10 @@ fn uses_variables(text: &str) -> bool {
     })
 }
 
-/// The default of `VAR:-d` or `VAR-d` (with no `$` in `d`).
-fn default_of(body: &str) -> Option<&str> {
+/// What `${body}` comes to with `env`: `VAR`, `VAR:-d` or `VAR-d` (with
+/// no `$` in `d`), `None` for anything else or a value that cannot be
+/// read.
+fn resolve<'a>(body: &'a str, env: &'a [EnvValue]) -> Option<&'a str> {
     let name_len = body
         .char_indices()
         .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
@@ -534,9 +655,23 @@ fn default_of(body: &str) -> Option<&str> {
     if name_len == 0 || body.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let op = &body[name_len..];
-    let default = op.strip_prefix(":-").or_else(|| op.strip_prefix('-'))?;
-    (!default.contains('$')).then_some(default)
+    let (name, op) = body.split_at(name_len);
+    let value = lookup(env, name);
+    if let Some(None) = value {
+        return None;
+    }
+    let value = value.flatten();
+    if op.is_empty() {
+        return value;
+    }
+    let (default, use_empty) = match op.strip_prefix(":-") {
+        Some(d) => (d, false),
+        None => (op.strip_prefix('-')?, true),
+    };
+    match value {
+        Some(v) if use_empty || !v.is_empty() => Some(v),
+        _ => (!default.contains('$')).then_some(default),
+    }
 }
 
 /// `text` (after interpolation) as a port, 1 to 65535.
@@ -552,9 +687,9 @@ fn unreadable(what: &str, token: &str) -> PlanError {
 }
 
 /// The container port the label gives.
-fn label_port(service: &str, value: &str) -> Result<u16, PlanError> {
+fn label_port(service: &str, value: &str, env: &[EnvValue]) -> Result<u16, PlanError> {
     let what = format!("the label {LINK_LABEL} of service {service}");
-    let (text, unresolved) = interpolate(value);
+    let (text, unresolved) = interpolate_in(value, env);
     if let Some(token) = unresolved.first() {
         return Err(unreadable(&what, token));
     }
@@ -565,7 +700,7 @@ fn label_port(service: &str, value: &str) -> Result<u16, PlanError> {
 /// The container port of one `ports` entry: short syntax
 /// (`[[ip:]published:]target[/proto]`, ranges give their first port) or
 /// long syntax (`target:`).
-fn container_port(service: &str, entry: &Value) -> Result<u16, PlanError> {
+fn container_port(service: &str, entry: &Value, env: &[EnvValue]) -> Result<u16, PlanError> {
     let what = format!("the port of service {service}");
     let not_a_port =
         |raw: &str| PlanError::Invalid(format!("{what} is {raw:?}, which is not a port."));
@@ -579,7 +714,7 @@ fn container_port(service: &str, entry: &Value) -> Result<u16, PlanError> {
         }
         other => (scalar(other).ok_or_else(|| not_a_port(""))?, false),
     };
-    let (text, unresolved) = interpolate(&raw);
+    let (text, unresolved) = interpolate_in(&raw, env);
     // The target is text[start..end]: in short syntax, after the last `:`
     // and before any `/proto`; in either, before a range's `-`.
     let (mut start, mut end) = (0, text.len());
@@ -1355,6 +1490,58 @@ mod tests {
                 "compose.override.yaml reads web.secret, which git ignores, so it is not sent.",
                 "compose.override.yaml reads /etc/app.env, which is outside the worktree, so it is not sent.",
             ]
+        );
+    }
+
+    #[test]
+    fn a_port_variable_comes_from_the_env_file_that_is_sent() {
+        let compose = "services:\n  web:\n    ports: [\"${PORT:-3000}\"]\n";
+        // Sent (git does not ignore it): compose on the machine reads it.
+        let tmp = repo(&[("compose.yaml", compose), (".env", "PORT=4000\n")]);
+        assert_eq!(plan(tmp.path()).unwrap().target, 4000);
+        // Not sent: the machine has no .env, so the default holds.
+        let tmp = repo(&[GITIGNORE, ("compose.yaml", compose), (".env", "PORT=4000\n")]);
+        assert_eq!(plan(tmp.path()).unwrap().target, 3000);
+        // No default needed when the sent .env has it; the label too.
+        let label = "services:\n  web:\n    labels: [\"openorchestra.port=$WEB_PORT\"]\n";
+        let tmp = repo(&[("compose.yaml", label), (".env", "WEB_PORT=5000\n")]);
+        assert_eq!(plan(tmp.path()).unwrap().target, 5000);
+    }
+
+    #[test]
+    fn an_empty_value_takes_the_default_only_with_a_colon() {
+        let env = sent_env("PORT=\n");
+        assert_eq!(interpolate_in("${PORT:-3000}", &env), ("3000".to_string(), vec![]));
+        assert_eq!(interpolate_in("${PORT-3000}", &env), (String::new(), vec![]));
+        // Unset: both take the default.
+        let env = sent_env("OTHER=1\n");
+        assert_eq!(interpolate_in("${PORT-3000}", &env), ("3000".to_string(), vec![]));
+        // So an empty port from - is no port, and says so.
+        let compose = "services:\n  web:\n    ports: [\"${PORT-3000}\"]\n";
+        let tmp = repo(&[("compose.yaml", compose), (".env", "PORT=\n")]);
+        assert_eq!(
+            plan(tmp.path()).unwrap_err().to_string(),
+            "the port of service web is \"${PORT-3000}\", which is not a port."
+        );
+    }
+
+    #[test]
+    fn the_env_file_reads_as_compose_reads_it() {
+        let env = sent_env(
+            "# a comment\n\nexport A=1\nB = two words # note\nC='lit $X'\nD=\"q\\\"d\"\nA=3\nE=${A}\nF=\"open\n",
+        );
+        let get = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("A"), Some(Some("3".into())));
+        assert_eq!(get("B"), Some(Some("two words".into())));
+        assert_eq!(get("C"), Some(Some("lit $X".into())));
+        assert_eq!(get("D"), Some(Some("q\"d".into())));
+        // Values openOrchestra cannot read stay unread: a variable in an
+        // unquoted or double-quoted value, an unclosed quote.
+        assert_eq!(get("E"), Some(None));
+        assert_eq!(get("F"), Some(None));
+        assert_eq!(
+            interpolate_in("${E:-1}", &env),
+            (HOLE.to_string(), vec!["${E:-1}".to_string()])
         );
     }
 

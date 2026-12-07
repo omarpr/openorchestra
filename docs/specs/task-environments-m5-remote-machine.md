@@ -407,7 +407,11 @@ sandbox.
   `"3000:3000"`, `"127.0.0.1:3000:3000"`, `"3000/tcp"`, ranges: first
   port), long syntax (`target:`), labels as a map or a list, and
   `${VAR:-default}` / `${VAR-default}` in a port (the default is used;
-  any other interpolation in the linked port is an error naming it).
+  any other interpolation in the linked port is an error naming it). When
+  the root `.env` is sent (git does not ignore it), compose on the machine
+  reads it, so a variable it sets fills the port as compose would:
+  `${VAR:-d}` takes `d` for an empty value, `${VAR-d}` does not, and
+  `${VAR}` needs no default (amended while building).
   `include:` and `extends:` are not followed (the after-`up` check is the
   safety net). The override sets `ports: !reset []` on every service that
   has ports and `ports: !override ["127.0.0.1::<target>"]` on the linked
