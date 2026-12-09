@@ -1268,4 +1268,453 @@ impl HarnessWorkspace {
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
+
+    /// Run a `write_report` foreman stage: save the previous stage's report to
+    /// a `.md` or `.txt` file under `~/.openorchestra/reports/<repo>/` without
+    /// pushing or opening a pull request.
+    pub(super) fn run_factory_write_report(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let attempts = live.run.attempts.len();
+        let stage_prompt = live
+            .run
+            .current()
+            .and_then(|a| live.blueprint.stage(&a.stage))
+            .map(|s| s.prompt.clone())
+            .unwrap_or_default();
+        let prev_outputs = live
+            .run
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|a| match &a.result {
+                Some(::factory::StageResult::Done { outputs, .. }) if !outputs.is_empty() => {
+                    Some(outputs.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let task_name = self
+            .factory_task(run_id)
+            .map(|(name, _)| name)
+            .unwrap_or_default();
+        let repo_name = self
+            .factory_repo_root(run_id)
+            .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "general".to_string());
+        let data_dir = self.data_dir.clone();
+        let run_id_owned = run_id.to_string();
+        let date_prefix = chrono::Local::now().format("%Y-%m-%d").to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let run_id_for_bg = run_id_owned.clone();
+            let saved = cx
+                .background_spawn(async move {
+                    write_factory_report(
+                        &data_dir,
+                        &cwd,
+                        &repo_name,
+                        &task_name,
+                        &run_id_for_bg,
+                        &stage_prompt,
+                        &prev_outputs,
+                        &date_prefix,
+                    )
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                if !ws.factory_on_attempts(&run_id_owned, attempts) {
+                    return;
+                }
+                let result = saved.map(|saved| {
+                    if let Some((task, _)) = ws.factory_task(&run_id_owned) {
+                        ws.set_note(format!("‘{task}’: report saved to {}", saved.path.display()));
+                    }
+                    let mut outputs = BTreeMap::new();
+                    outputs.insert(
+                        "report_path".to_string(),
+                        serde_json::json!(saved.path.display().to_string()),
+                    );
+                    outputs.insert("file_name".to_string(), serde_json::json!(saved.file_name));
+                    outputs.insert(
+                        "report".to_string(),
+                        serde_json::json!(capped(&saved.content, MAX_REPORT_OUTPUT_CHARS)),
+                    );
+                    outputs
+                });
+                ws.finish_factory_job(&run_id_owned, None, result, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+const MAX_REPORT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REPORT_OUTPUT_CHARS: usize = 128 * 1024;
+
+pub(super) struct SavedReport {
+    pub(super) path: PathBuf,
+    pub(super) file_name: String,
+    pub(super) content: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_factory_report(
+    data_dir: &Path,
+    cwd: &Path,
+    repo_name: &str,
+    task_name: &str,
+    run_id: &str,
+    stage_prompt: &str,
+    outputs: &BTreeMap<String, serde_json::Value>,
+    date_prefix: &str,
+) -> Result<SavedReport, String> {
+    let str_output = |key: &str| -> Option<String> {
+        outputs.get(key).and_then(|v| match v {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
+    };
+
+    let explicit_filename = str_output("filename");
+    let explicit_report_path = str_output("report_path");
+    let plain_text = is_plain_text_report(
+        str_output("format").as_deref(),
+        explicit_filename.as_deref().or(explicit_report_path.as_deref()),
+        stage_prompt,
+    );
+    let ext = if plain_text { "txt" } else { "md" };
+
+    let mut content = ["report", "markdown", "content", "body", "answer", "summary"]
+        .into_iter()
+        .find_map(&str_output);
+
+    if content.is_none()
+        && let Some(rel) = explicit_report_path.as_deref()
+    {
+        content = Some(read_worktree_report(cwd, rel)?);
+    }
+
+    let content = match content {
+        Some(text) => text,
+        None => format_outputs_as_report(outputs, plain_text)
+            .ok_or_else(|| "No report content was produced by the previous stage.".to_string())?,
+    };
+
+    let title = str_output("title").or_else(|| {
+        let trimmed = task_name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+
+    let mut final_body = if !plain_text
+        && !content.trim_start().starts_with("# ")
+        && let Some(title) = title
+    {
+        format!("# {title}\n\n{content}")
+    } else {
+        content
+    };
+    if !final_body.ends_with('\n') {
+        final_body.push('\n');
+    }
+
+    let repo_dir = sanitize_segment(repo_name, "general", 48);
+    let requested_stem = explicit_filename
+        .as_deref()
+        .or_else(|| {
+            explicit_report_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        })
+        .map(strip_report_ext)
+        .map(|s| sanitize_segment(s, "", 64))
+        .filter(|s| !s.is_empty());
+
+    let base_stem = requested_stem.unwrap_or_else(|| {
+        let tail = sanitize_segment(task_name, "", 48);
+        let tail = if tail.is_empty() {
+            sanitize_segment(run_id, "report", 48)
+        } else {
+            tail
+        };
+        format!("{date_prefix}-{tail}")
+    });
+
+    let folder = data_dir.join("reports").join(repo_dir);
+    let (file_name, path) = unique_report_path(&folder, &base_stem, run_id, ext);
+    crate::state_files::write_private(&path, final_body.as_bytes())
+        .map_err(|e| format!("Could not write report file {}: {e}", path.display()))?;
+    Ok(SavedReport {
+        path,
+        file_name,
+        content: final_body,
+    })
+}
+
+fn is_plain_text_report(format: Option<&str>, filename: Option<&str>, prompt: &str) -> bool {
+    if let Some(fmt) = format {
+        let lower = fmt.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "txt" | "text" | "plain" | "plain-text" | "plaintext") {
+            return true;
+        }
+        if matches!(lower.as_str(), "md" | "markdown") {
+            return false;
+        }
+    }
+    if let Some(name) = filename {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.ends_with(".txt") {
+            return true;
+        }
+        if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            return false;
+        }
+    }
+    let prompt_lower = prompt.to_ascii_lowercase();
+    prompt_lower.contains(".txt") && !prompt_lower.contains(".md")
+}
+
+fn strip_report_ext(name: &str) -> &str {
+    let trimmed = name.trim();
+    for suffix in [".md", ".MD", ".markdown", ".txt", ".TXT"] {
+        if let Some(stem) = trimmed.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    trimmed
+}
+
+fn sanitize_segment(raw: &str, fallback: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']);
+    let reserved = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if trimmed.is_empty() || reserved.contains(&trimmed) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_report_path(folder: &Path, base_stem: &str, run_id: &str, ext: &str) -> (String, PathBuf) {
+    let first_name = format!("{base_stem}.{ext}");
+    let first_path = folder.join(&first_name);
+    if !first_path.exists() {
+        return (first_name, first_path);
+    }
+    let run_suffix = sanitize_segment(run_id, "run", 24);
+    let with_run_name = format!("{base_stem}-{run_suffix}.{ext}");
+    let with_run_path = folder.join(&with_run_name);
+    if !with_run_path.exists() {
+        return (with_run_name, with_run_path);
+    }
+    for n in 2..1000 {
+        let name = format!("{base_stem}-{run_suffix}-{n}.{ext}");
+        let path = folder.join(&name);
+        if !path.exists() {
+            return (name, path);
+        }
+    }
+    (with_run_name, with_run_path)
+}
+
+fn read_worktree_report(cwd: &Path, rel: &str) -> Result<String, String> {
+    let rel_path = Path::new(rel.trim());
+    if rel.trim().is_empty() || rel_path.is_absolute() || rel_path.has_root() {
+        return Err("Report path must be relative to the worktree.".to_string());
+    }
+    let root = std::fs::canonicalize(cwd)
+        .map_err(|e| format!("Could not resolve worktree for report_path: {e}"))?;
+    let target = std::fs::canonicalize(cwd.join(rel_path))
+        .map_err(|e| format!("Could not find report_path ‘{rel}’: {e}"))?;
+    if !target.starts_with(&root) {
+        return Err(format!("report_path ‘{rel}’ points outside the worktree."));
+    }
+    let mut file = os_compat::fs::open_regular(&target)
+        .map_err(|e| format!("Could not read report_path ‘{rel}’: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect report_path ‘{rel}’: {e}"))?
+        .len();
+    if len > MAX_REPORT_FILE_BYTES {
+        return Err(format!("report_path ‘{rel}’ exceeds the 2 MiB report limit."));
+    }
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut file, &mut buf)
+        .map_err(|e| format!("Could not read report_path ‘{rel}’: {e}"))?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        return Err(format!("report_path ‘{rel}’ is empty."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_outputs_as_report(
+    outputs: &BTreeMap<String, serde_json::Value>,
+    plain_text: bool,
+) -> Option<String> {
+    let skip = ["title", "filename", "format", "report_path"];
+    let mut sections = Vec::new();
+    for (key, value) in outputs {
+        if skip.contains(&key.as_str()) {
+            continue;
+        }
+        let text = match value {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Null => String::new(),
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let label = key.replace('_', " ");
+        let mut chars = label.chars();
+        let heading = match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => key.clone(),
+        };
+        if plain_text {
+            sections.push(format!("{heading}\n{text}"));
+        } else {
+            sections.push(format!("## {heading}\n\n{text}"));
+        }
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+#[cfg(test)]
+mod write_report_tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), serde_json::json!(v)))
+            .collect()
+    }
+
+    #[test]
+    fn writes_markdown_report_with_title_and_deduplicates_same_day_runs() {
+        let data = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let outputs = map(&[
+            ("title", "Daily Audit"),
+            ("report", "## Findings\n- All green."),
+        ]);
+        let first = write_factory_report(
+            data.path(),
+            cwd.path(),
+            "omar-harness",
+            "Daily Audit",
+            "schedule-1-1",
+            "",
+            &outputs,
+            "2026-12-09",
+        )
+        .unwrap();
+        assert_eq!(first.file_name, "2026-12-09-daily-audit.md");
+        assert!(first.path.starts_with(data.path().join("reports").join("omar-harness")));
+        let body = std::fs::read_to_string(&first.path).unwrap();
+        assert_eq!(body, "# Daily Audit\n\n## Findings\n- All green.\n");
+
+        let second = write_factory_report(
+            data.path(),
+            cwd.path(),
+            "omar-harness",
+            "Daily Audit",
+            "schedule-1-2",
+            "",
+            &outputs,
+            "2026-12-09",
+        )
+        .unwrap();
+        assert_eq!(second.file_name, "2026-12-09-daily-audit-schedule-1-2.md");
+        assert!(second.path.is_file());
+    }
+
+    #[test]
+    fn writes_plain_text_report_without_markdown_heading() {
+        let data = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let outputs = map(&[
+            ("filename", "daily-summary.txt"),
+            ("format", "txt"),
+            ("report", "Service healthy.\nNo alerts."),
+        ]);
+        let saved = write_factory_report(
+            data.path(),
+            cwd.path(),
+            "my-repo",
+            "Health",
+            "r1",
+            "",
+            &outputs,
+            "2026-12-09",
+        )
+        .unwrap();
+        assert_eq!(saved.file_name, "daily-summary.txt");
+        let body = std::fs::read_to_string(&saved.path).unwrap();
+        assert_eq!(body, "Service healthy.\nNo alerts.\n");
+    }
+
+    #[test]
+    fn reads_in_worktree_report_path_and_blocks_escapes() {
+        let data = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let cwd = parent.path().join("worktree");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("draft.md"), "# Draft\n\nContents").unwrap();
+        std::fs::write(parent.path().join("secret.md"), "secret").unwrap();
+
+        let saved = write_factory_report(
+            data.path(),
+            &cwd,
+            "repo",
+            "Report",
+            "r1",
+            "",
+            &map(&[("report_path", "draft.md")]),
+            "2026-12-09",
+        )
+        .unwrap();
+        assert_eq!(saved.file_name, "draft.md");
+        assert_eq!(std::fs::read_to_string(&saved.path).unwrap(), "# Draft\n\nContents\n");
+
+        let escape = write_factory_report(
+            data.path(),
+            &cwd,
+            "repo",
+            "Report",
+            "r2",
+            "",
+            &map(&[("report_path", "../secret.md")]),
+            "2026-12-09",
+        );
+        assert!(escape.is_err());
+    }
 }

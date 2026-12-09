@@ -22,8 +22,8 @@ use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, StageMark, display_stamp, fix_cap, fix_rounds_tip, group_of,
     idea_duration, idea_items, idea_state_text, local_offset_secs, permissions_label, pr_url, progress_label,
-    run_edge_label, stage_about, stage_attempts, stage_mark, stage_status, time_chip, workflow_display_name,
-    PROOF_DONE, RISK_HIGH,
+    run_edge_label, saved_report, stage_about, stage_attempts, stage_mark, stage_status, time_chip,
+    workflow_display_name, PROOF_DONE, RISK_HIGH,
 };
 use crate::workspace::factory_load::graph_layout;
 
@@ -748,6 +748,36 @@ impl HarnessWorkspace {
                 chip("permissions", level.to_string(), hx.tx1).tooltip(tip(format!("{level} permissions")))
             }))
             .children(words);
+        let read_report = saved_report(self.factory_entry_blueprint(e), &e.run).map(|report| {
+            let tip_text = format!("Open {}", report.path);
+            let title = format!("{} · {}", e.task_name, report.file_name);
+            fv_button("factory-read-report", "Read report", true, true, hx)
+                .tooltip(tip(tip_text))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    // Read the saved report file when it sits under openOrchestra's
+                    // reports folder; fall back to the stored run output if moved.
+                    let reports_root = ws.data_dir.join("reports");
+                    let from_disk = std::fs::canonicalize(&reports_root)
+                        .ok()
+                        .and_then(|root| {
+                            let target = std::fs::canonicalize(&report.path).ok()?;
+                            if !target.starts_with(&root) {
+                                return None;
+                            }
+                            let mut file = os_compat::fs::open_regular(&target).ok()?;
+                            if file.metadata().ok()?.len() > 2 * 1024 * 1024 {
+                                return None;
+                            }
+                            let mut text = String::new();
+                            std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+                            Some(text)
+                        });
+                    let text = from_disk
+                        .or_else(|| report.content.clone())
+                        .unwrap_or_else(|| format!("Report file: `{}`", report.path));
+                    ws.open_factory_reader(title.clone(), text.clone(), &text, window, cx);
+                }))
+        });
         // An archived task has nothing left to open. While the current
         // stage's agent tab is open, Open task brings it to the front.
         let open_task = (!e.archived).then(|| {
@@ -795,6 +825,7 @@ impl HarnessWorkspace {
                             .flex_none()
                             .items_center()
                             .gap_1p5()
+                            .children(read_report)
                             .children(open_task)
                             .children(self.render_factory_run_controls(pane, key, e, hx, cx)),
                     ),
