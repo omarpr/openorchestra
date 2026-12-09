@@ -166,7 +166,7 @@ pub(super) struct LiveRun {
     /// This instance's lock on the run's `run.lock`, held for as long as
     /// the run is loaded. `None`: another instance drives the run, and this
     /// one shows it without ticking, saving or offering its buttons.
-    lease: Option<std::fs::File>,
+    lease: Option<::factory::RunLease>,
     /// The user's answer while its line is being typed into the current
     /// attempt's agent, until the agent is confirmed running and the line
     /// sent. Should the agent turn out gone, the answer goes to a fresh
@@ -361,7 +361,7 @@ fn run_blueprint(
 }
 
 /// [`::factory::lease_run`], serialized with the board load's lease probes.
-fn lease_run(runs_dir: &Path, run_id: &str) -> std::io::Result<Option<std::fs::File>> {
+fn lease_run(runs_dir: &Path, run_id: &str) -> std::io::Result<Option<::factory::RunLease>> {
     let _gate = super::factory_load::lease_gate();
     ::factory::lease_run(runs_dir, run_id)
 }
@@ -387,7 +387,7 @@ fn adopt_run(
     mut run: Run,
     cwd: PathBuf,
     worktree_id: &str,
-    lease: Option<std::fs::File>,
+    lease: Option<::factory::RunLease>,
     current: &Blueprint,
     now: &str,
 ) -> (LiveRun, bool) {
@@ -469,7 +469,7 @@ fn adopt_run(
 /// A new item run of the idea `parent`, leased here by `lease` (`None`: it
 /// is another instance's, read from disk): it shares the idea's task,
 /// worktree and workflow.
-fn item_live(parent: &LiveRun, run: Run, lease: Option<std::fs::File>) -> LiveRun {
+fn item_live(parent: &LiveRun, run: Run, lease: Option<::factory::RunLease>) -> LiveRun {
     LiveRun {
         run,
         blueprint: parent.blueprint.clone(),
@@ -839,7 +839,7 @@ fn adopt_chain(
     task_slug: &str,
     cwd: &Path,
     worktree_id: &str,
-    first: (Run, std::fs::File),
+    first: (Run, ::factory::RunLease),
     rest: Vec<Run>,
     now: &str,
 ) -> Vec<String> {
@@ -3222,7 +3222,7 @@ pub(crate) fn write_split_items(
     idea: &str,
     bp: &Blueprint,
     items: &[Run],
-) -> Result<Vec<std::fs::File>, String> {
+) -> Result<Vec<::factory::RunLease>, String> {
     // Before the leases: each item's lock lives in its run folder.
     remove_idea_items(runs_dir, idea);
     let mut leases = Vec::new();
@@ -9150,6 +9150,7 @@ mod tests {
                 "Request to PR",
                 "Request to Ready PR",
                 "Autonomous Request to PR",
+                "Report",
                 "broken",
                 "Mine",
                 "blueprint.yaml"
@@ -9158,12 +9159,13 @@ mod tests {
         assert!(matches!(sources[0].origin, Origin::Builtin));
         assert!(matches!(sources[1].origin, Origin::Builtin));
         assert!(matches!(sources[2].origin, Origin::Builtin));
-        assert!(matches!(&sources[3].origin, Origin::Folder(dir) if *dir == broken));
-        assert!(sources[3].workflow.is_err());
-        assert!(matches!(&sources[4].origin, Origin::Folder(dir) if *dir == mine));
-        assert_eq!(sources[4].workflow.as_ref().unwrap().name, "Mine");
-        assert!(matches!(&sources[5].origin, Origin::Legacy(dir) if *dir == factory_dir));
-        assert!(sources[5].workflow.is_err());
+        assert!(matches!(sources[3].origin, Origin::Builtin));
+        assert!(matches!(&sources[4].origin, Origin::Folder(dir) if *dir == broken));
+        assert!(sources[4].workflow.is_err());
+        assert!(matches!(&sources[5].origin, Origin::Folder(dir) if *dir == mine));
+        assert_eq!(sources[5].workflow.as_ref().unwrap().name, "Mine");
+        assert!(matches!(&sources[6].origin, Origin::Legacy(dir) if *dir == factory_dir));
+        assert!(sources[6].workflow.is_err());
         assert!(sources.iter().all(|s| !s.replaces_builtin));
     }
 
@@ -9207,14 +9209,14 @@ mod tests {
         let sources = load_workflows(data.path());
         assert_eq!(
             labels(&sources),
-            ["Request to Ready PR", "Autonomous Request to PR", "Request to PR"],
+            ["Request to Ready PR", "Autonomous Request to PR", "Report", "Request to PR"],
             "the built-in Request to PR is not listed beside yours"
         );
-        assert!(matches!(&sources[2].origin, Origin::Folder(dir) if *dir == mine));
-        assert!(sources[2].replaces_builtin);
+        assert!(matches!(&sources[3].origin, Origin::Folder(dir) if *dir == mine));
+        assert!(sources[3].replaces_builtin);
         assert!(!sources[0].replaces_builtin);
         assert!(
-            sources[2]
+            sources[3]
                 .workflow
                 .as_ref()
                 .unwrap()
@@ -9240,6 +9242,7 @@ mod tests {
                 "Request to PR",
                 "Request to Ready PR",
                 "Autonomous Request to PR",
+                "Report",
                 "Mine",
                 "Other",
                 "Legacy"
@@ -9267,6 +9270,7 @@ mod tests {
             [
                 "Request to Ready PR",
                 "Autonomous Request to PR",
+                "Report",
                 "Mine",
                 "Other",
                 "Mine",
@@ -9300,7 +9304,13 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "Mine"]
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "Autonomous Request to PR",
+                "Report",
+                "Mine"
+            ]
         );
         assert!(
             workflows[0].stage("build").is_some(),
@@ -9334,7 +9344,13 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "Mine"]
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "Autonomous Request to PR",
+                "Report",
+                "Mine"
+            ]
         );
         let later = root.join("b").join("blueprint.yaml");
         assert_eq!(
@@ -9355,7 +9371,13 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "mine"]
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "Autonomous Request to PR",
+                "Report",
+                "mine"
+            ]
         );
         assert!(warnings.is_empty(), "{warnings:?}");
 

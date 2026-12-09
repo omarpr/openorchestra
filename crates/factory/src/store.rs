@@ -127,14 +127,28 @@ pub fn keep_prompt(
     Ok(path)
 }
 
+/// An exclusive lease on a run's `run.lock` file.
+///
+/// Explicitly unlocks on drop: on Unix, a child process between `fork` and
+/// `exec` can briefly hold a duplicate of the open file description, which
+/// would keep `flock` alive past `close` without an explicit `unlock`.
+#[derive(Debug)]
+pub struct RunLease(fs::File);
+
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// This process's lease on run `run_id`: an exclusive lock on
-/// `<runs_dir>/<run_id>/run.lock`, held while the returned file stays
-/// open. `Ok(None)` when another holder (another app instance) has it.
+/// `<runs_dir>/<run_id>/run.lock`, held while the returned lease stays
+/// alive. `Ok(None)` when another holder (another app instance) has it.
 /// `run.json` itself is replaced on every save, so it cannot carry a lock.
-pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<fs::File>> {
+pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<RunLease>> {
     let file = open_run_dir(runs_dir, run_id)?.open_lock("run.lock")?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(RunLease(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
@@ -156,8 +170,12 @@ pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
         Err(e) => return Err(e),
     };
     match file.try_lock() {
-        // Dropping the file releases the lock.
-        Ok(()) => Ok(false),
+        // Unlock explicitly so a concurrent fork/exec child cannot keep the
+        // probe lock alive after `file` closes.
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
         Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }

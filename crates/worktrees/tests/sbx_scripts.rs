@@ -239,6 +239,23 @@ fn env(settings: &[(&str, &str)]) -> Env {
     }
 }
 
+/// Parallel tests write freshly created scripts while sibling threads `fork`
+/// for `Command::spawn`; on Linux a forked child can momentarily inherit a
+/// writable fd until its own `execve` closes `O_CLOEXEC` fds, causing
+/// `ETXTBSY` ("Text file busy") when executing the script.
+fn spawn_retry(cmd: &mut Command) -> Child {
+    for _ in 0..50 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("spawn failed: {err}"),
+        }
+    }
+    cmd.spawn().unwrap()
+}
+
 impl Env {
     fn command(&self, script: &Path, extra: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(script);
@@ -271,17 +288,20 @@ impl Env {
     /// Start in the background, in its own process group like a tab.
     fn spawn_start(&self, extra: &[(&str, &str)]) -> Child {
         let out = fs::File::create(&self.out).unwrap();
-        self.command(&self.start, extra)
-            .stdout(out.try_clone().unwrap())
+        let mut cmd = self.command(&self.start, extra);
+        cmd.stdout(out.try_clone().unwrap())
             .stderr(out)
-            .process_group(0)
-            .spawn()
-            .unwrap()
+            .process_group(0);
+        spawn_retry(&mut cmd)
     }
 
     /// Run a script to the end: (exit code, output).
     fn run(&self, script: &Path, extra: &[(&str, &str)]) -> (i32, String) {
-        let out = self.command(script, extra).stdin(Stdio::null()).output().unwrap();
+        let mut cmd = self.command(script, extra);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = spawn_retry(&mut cmd).wait_with_output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),

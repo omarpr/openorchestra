@@ -350,6 +350,23 @@ fn env() -> Env {
     }
 }
 
+/// Parallel tests write freshly created scripts while sibling threads `fork`
+/// for `Command::spawn`; on Linux a forked child can momentarily inherit a
+/// writable fd until its own `execve` closes `O_CLOEXEC` fds, causing
+/// `ETXTBSY` ("Text file busy") when executing the script.
+fn spawn_retry(cmd: &mut Command) -> Child {
+    for _ in 0..50 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("spawn failed: {err}"),
+        }
+    }
+    cmd.spawn().unwrap()
+}
+
 impl Env {
     /// The values the app gives the scripts, with `extra` replacing or
     /// adding (an empty key list removes nothing).
@@ -406,15 +423,12 @@ impl Env {
     fn run_with(&self, script: &Path, extra: &[(&str, &str)], remove: &[&str]) -> (i32, String) {
         let path = self.root.join("run.txt");
         let out = fs::File::create(&path).unwrap();
-        let mut child = Start(
-            self.command(script, extra, remove)
-                .stdin(Stdio::null())
-                .stdout(out.try_clone().unwrap())
-                .stderr(out)
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        );
+        let mut cmd = self.command(script, extra, remove);
+        cmd.stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .process_group(0);
+        let mut child = Start(spawn_retry(&mut cmd));
         let code = wait_exit(&mut child, 60);
         let text = fs::read_to_string(&path).unwrap_or_default();
         match code {
@@ -435,15 +449,12 @@ impl Env {
     /// Start in the background, in its own process group like a tab.
     fn spawn_start(&self, extra: &[(&str, &str)]) -> Start {
         let out = fs::File::create(&self.out).unwrap();
-        Start(
-            self.command(&self.start, extra, &[])
-                .stdin(Stdio::null())
-                .stdout(out.try_clone().unwrap())
-                .stderr(out)
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        )
+        let mut cmd = self.command(&self.start, extra, &[]);
+        cmd.stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .process_group(0);
+        Start(spawn_retry(&mut cmd))
     }
     fn output(&self) -> String {
         fs::read_to_string(&self.out).unwrap_or_default()
