@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.12.0 - 2026-12-08
+
 ### Added
 
 - A built-in **Autonomous Request to PR** workflow: Claude Code runs triage, spec, plan, implement and verify with no approval stops, and Codex answers the questions a stage asks so that stage carries on with the answer. Code changes come back as a draft PR. Both agent CLIs need to be installed and signed in.
