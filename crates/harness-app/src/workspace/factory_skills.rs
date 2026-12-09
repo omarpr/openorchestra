@@ -39,6 +39,9 @@ pub(crate) fn held_for_skill(run: &Run) -> bool {
 /// under way (not a split idea, whose items verify, nor an item still
 /// waiting its turn, whose worktree is on another item's branch).
 pub(crate) fn early_skill_due(bp: &Blueprint, run: &Run) -> bool {
+    if bp.question_stage.is_some() {
+        return false;
+    }
     let Some(verify) = bp.verify_stage() else {
         return false;
     };

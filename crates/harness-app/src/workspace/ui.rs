@@ -19,6 +19,7 @@ pub(crate) use diff::{BinaryBody, SyntaxState};
 mod diff_edit;
 mod factory_graph;
 mod factory_list;
+pub(super) mod factory_schedules;
 /// `pub(crate)` for `FactoryReader`, the workspace's open reader.
 pub(crate) mod factory_reader;
 mod factory_record;

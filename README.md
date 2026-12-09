@@ -67,6 +67,19 @@ Bash) and no tmux.
   issue is closed by the PR when it merges, except when the run is split into
   stacked PRs or the task also has a Linear ticket: then close the issue
   yourself. The factory is in preview.
+- **Autonomous Request to PR.** This built-in workflow runs triage, planning,
+  implementation, and verification with Claude Code. Codex answers questions
+  the workflow encounters, then the asking stage continues with that answer.
+  The workflow runs without stage approvals and hands code changes back as a
+  draft PR. Both agent CLIs need to be installed and signed in.
+- **Factory Schedules.** Open Factories → Schedules to run a workflow daily,
+  on weekdays, or weekly. Each run gets a fresh task and worktree. Use Run now
+  to try a schedule and open its Factory runs from History. Schedules use
+  the current saved workflow, including its agents and approvals. Set the time
+  with the AM/PM picker. Schedules follow the computer's
+  local time and fire while an openOrchestra window is open and the computer
+  is awake. A schedule skips missed times and occurrences while its previous
+  run is active.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that hands each repo its part with `oo`. Setup and teardown hooks can prepare

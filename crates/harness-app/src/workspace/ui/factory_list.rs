@@ -407,6 +407,12 @@ impl HarnessWorkspace {
             RowAction::Held => {
                 return Some(self.render_held_actions(e, "factory-row", hx, cx).into_any_element());
             }
+            RowAction::Dismiss => {
+                return Some(
+                    self.render_dismiss_held_button(id("dismiss"), run_id, hx, cx)
+                        .into_any_element(),
+                );
+            }
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
@@ -497,15 +503,26 @@ impl HarnessWorkspace {
                         ws.factory_mark_held_ready(&ready_id, window, cx);
                     })),
             )
-            .child(
-                fv_button(id("dismiss"), "Dismiss", false, true, hx)
-                    .tooltip(tip("Leave the PR a draft"))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        cx.stop_propagation();
-                        ws.factory_dismiss_held(&dismiss_id, cx);
-                    })),
-            )
+            .child(self.render_dismiss_held_button(id("dismiss"), dismiss_id, hx, cx))
             .children(retry)
+    }
+
+    /// The **Dismiss** button for a held run (in its full held action bar,
+    /// or alone on an archived task's held run). Acts without choosing the
+    /// row.
+    pub(super) fn render_dismiss_held_button(
+        &self,
+        id: gpui::SharedString,
+        run_id: String,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        fv_button(id, "Dismiss", false, true, hx)
+            .tooltip(tip("Clear the hold without changing the PR"))
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                cx.stop_propagation();
+                ws.factory_dismiss_held(&run_id, cx);
+            }))
     }
 
     /// One row of the list: its state dot, its task and time on one line;

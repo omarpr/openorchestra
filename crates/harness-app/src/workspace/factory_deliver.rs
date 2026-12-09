@@ -9,11 +9,11 @@ use forge::Forge;
 use std::collections::BTreeMap;
 use super::factory::{
     chain_building, chain_size, closes_for, Deadlines, deliver_plan, deliver_reads, delivered_outputs, DeliverPlan,
-    expect_link, FACTORY_FOOTER_MARK, foreman_fail, handoff_note, handoff_request_with, held_retry_blocked,
-    hold_at_handoff, idea_name, item_pr_base, ItemPart, last_green_commit, linked, live_pr, live_pr_info,
-    mark_held_ready, mark_pr_ready, MARKED_READY_NOTE, MAX_CAPTION, no_pr_note, one_line, open_pr_url, Opened,
-    plan_path, pr_link, pr_outputs, PROOF_EXTENSIONS, ReadyJob, reverify_or_hold, run_pr_url, stack_pr,
-    VIDEO_EXTENSIONS, with_closes,
+    dismiss_held_on_disk, DiskMarkDone, expect_link, FACTORY_FOOTER_MARK, foreman_fail, handoff_note,
+    handoff_request_with, held_retry_blocked, hold_at_handoff, idea_name, item_pr_base, ItemPart, last_green_commit,
+    linked, live_pr, live_pr_info, mark_held_ready, mark_pr_ready, MARKED_READY_NOTE, MAX_CAPTION, no_pr_note,
+    one_line, open_pr_url, Opened, plan_path, pr_link, pr_outputs, PROOF_EXTENSIONS, ReadyJob, reverify_or_hold,
+    run_pr_url, stack_pr, VIDEO_EXTENSIONS, with_closes,
 };
 use super::factory_restack::{DeadlineRunner, deliver_goes_on, forge_error_text};
 
@@ -1032,21 +1032,53 @@ impl HarnessWorkspace {
     }
 
     /// A held run's **Dismiss**: the hold is cleared and its PR stays the
-    /// draft it is.
+    /// draft (or closed PR) it is. A run already loaded here is cleared in
+    /// place when this instance holds it; any other (including an archived
+    /// task's run or an item of a built idea) is cleared on disk under its
+    /// lease ([`dismiss_held_on_disk`]), touching no worktree, tab, chain
+    /// or queue.
     pub(crate) fn factory_dismiss_held(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
+        if self.factory_marking_ready(run_id) {
             return;
         }
-        let Some(live) = self
-            .factory
-            .runs
-            .get_mut(run_id)
-            .filter(|l| l.held() && l.run.held.is_some())
-        else {
+        // Loaded here: never lease a second time (this instance holds it,
+        // or knows another instance does).
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            if !live.held() {
+                let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+                self.set_error_note(format!(
+                    "‘{task}’: another openOrchestra instance is running this run."
+                ));
+                cx.notify();
+                return;
+            }
+            if live.run.state != RunState::Completed || live.run.held.is_none() {
+                return;
+            }
+            live.run.release_hold();
+            self.save_factory_run(run_id, cx);
+            cx.notify();
+            return;
+        }
+        let Some(e) = self.factory_board.iter().find(|e| e.run.id == run_id) else {
             return;
         };
-        live.run.release_hold();
-        self.save_factory_run(run_id, cx);
+        let slug = e.task_slug.clone();
+        let task = e.task_name.clone();
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &slug);
+        match dismiss_held_on_disk(&runs_dir, run_id) {
+            Ok(DiskMarkDone::Marked | DiskMarkDone::Unchanged) => {}
+            Ok(DiskMarkDone::Elsewhere) => {
+                self.set_error_note(format!(
+                    "‘{task}’: another openOrchestra instance is running this run."
+                ));
+                cx.notify();
+                return;
+            }
+            Err(e) => log::warn!("could not dismiss held factory run {run_id}: {e}"),
+        }
+        self.factory_load.drop_archived(&mut self.factory_archived, &slug);
+        self.reload_factory_board(cx);
         cx.notify();
     }
 

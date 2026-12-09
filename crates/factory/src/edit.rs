@@ -105,6 +105,9 @@ pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
 pub fn delete_stage(bp: &mut Blueprint, name: &str) -> Option<String> {
     let old_order: Vec<String> = bp.stage_order().iter().map(|s| s.to_string()).collect();
     bp.stages.remove(name);
+    if bp.question_stage.as_deref() == Some(name) {
+        bp.question_stage = None;
+    }
     for s in bp.stages.values_mut() {
         s.to.retain(|r| r.stage != name);
         if s.split.as_deref() == Some(name) {
@@ -155,6 +158,9 @@ pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) -> Result<(), Stri
     }
     if bp.start == from {
         bp.start = to.to_string();
+    }
+    if bp.question_stage.as_deref() == Some(from) {
+        bp.question_stage = Some(to.to_string());
     }
     Ok(())
 }
@@ -492,6 +498,7 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
     }
     let reaches_end = order
         .iter()
+        .filter(|name| bp.question_stage.as_deref() != Some(**name))
         .filter_map(|n| bp.stage(n))
         .any(|s| s.to.iter().any(|r| r.stage == END));
     if !reaches_end {

@@ -1,0 +1,132 @@
+blueprint:
+  name: Autonomous Request to PR
+  permissions: unattended
+  question_stage: answer_question
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      about: |-
+        Reads the request and the code, then decides what it needs: just an answer, a direct change, or a spec first.
+      worker: builder
+      agent: claude-code
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+      outputs: |-
+        goal: answer or change.
+        complexity: small, medium, or large, and any behavior choices left open.
+        spec: whether a spec is needed, and why.
+        answer: for an answer-only request, the answer; otherwise "none".
+      prompt:
+        file: stages/autonomous_triage.md
+      to:
+        - stage: spec
+          when: A spec is needed, or the requester asked for one.
+        - stage: implement
+          when: The goal is a change, and no spec is needed.
+        - stage: handoff
+          when: Otherwise. The request was answer-only.
+    spec:
+      about: |-
+        Writes a short spec (behaviour, approach and checks) and commits it to the branch.
+      worker: builder
+      agent: claude-code
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+      outputs: |-
+        spec_path: the path of the committed spec file, relative to the repository root.
+        decisions: the choices the requester made, and the assumptions recorded.
+        open_questions: a JSON list of the decisions you could not make yourself, each {"question", "options" (optional), "recommended", "why"}; [] when there are none.
+      prompt:
+        file: stages/spec.md
+      to:
+        - stage: implement
+          when: The spec fits one pull request.
+        - stage: plan
+          when: The spec needs several pull requests.
+    plan:
+      about: |-
+        Breaks the spec into ordered implementation steps and checks that every requirement is covered. The implementer builds the plan on this branch.
+      worker: builder
+      agent: claude-code
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the spec outputs.
+      outputs: |-
+        items: a JSON list, in build order, of the implementation steps, each {"title", "goal", "done_when", "files" (optional list of paths)}. Each step is testable on its own.
+        coverage: a JSON list with one entry per requirement of the spec, each {"requirement", "items"}, where items are the 1-based numbers of the entries in `items` that deliver it; a requirement no item delivers has "items": [].
+        plan_path: the path of the committed plan document, relative to the repository root.
+      prompt:
+        file: stages/autonomous_plan.md
+      to: implement
+    implement:
+      about: |-
+        Makes the change, commits it, and runs the checks. Hands back a title and description for the pull request.
+      worker: builder
+      agent: claude-code
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the spec outputs, when there is one.
+        plan: the plan outputs, when there is one.
+      outputs: |-
+        summary: what changed and why, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+        pr_title: a pull request title.
+        pr_body: the pull request description, in Markdown.
+      prompt:
+        file: stages/implement.md
+      to: verify
+    verify:
+      about: |-
+        Starts the app, proves the change on it with screenshots or a short video, and rates the merge risk. Stops the run after three rounds.
+      worker: builder
+      agent: claude-code
+      effort: high
+      max_rounds: 3
+      verifies: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs, when there is one.
+        spec: the spec outputs, when there is one.
+        plan: the plan outputs, when there is one.
+        implement: the implement outputs, when there is one.
+        skills: the verification and merge-risk skill paths and the port to use (set by openOrchestra).
+      outputs: |-
+        ui_change: "yes" or "no", then a colon and a one-line reason (for example "yes: the export button moved to the toolbar").
+        works: works, broken (the change does not do what it should on the running app), or could_not_run (the app would not start: missing secrets, services, or a sandbox refusal).
+        proof: a JSON list of the proof files, each {"path", "caption"}, with paths relative to the worktree and under .harness/proof/; [] when there is none.
+        problems: for a broken result, a JSON list of what is wrong, each {"problem", "fix"}; [] otherwise.
+        risk: low, medium or high, as the merge-risk skill rates it.
+        risk_report: the merge-risk report, in the merge-risk skill's Markdown format.
+        gotchas: a JSON list of short lines worth adding to the verification skill; [] when there are none.
+      prompt:
+        file: stages/verify.md
+      to: handoff
+    handoff:
+      about: |-
+        Done by openOrchestra itself: pushes the branch and opens a draft pull request, or reports the answer.
+      worker: foreman
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Deliver the result to the requester, including the PR link when there is one.
+      to: end
+    answer_question:
+      about: |-
+        Codex researches a question from the current agent using the brief and repository, then hands its answer back to that stage.
+      worker: builder
+      agent: codex
+      max_rounds: 4
+      inputs: |-
+        request: the original task brief and its attachments.
+        question: the question another agent asked.
+        asking_stage: the stage that needs the answer.
+        context: the asking stage's inputs and any answers already received.
+      outputs: |-
+        answer: a concrete decision with evidence or a clearly stated, reversible assumption.
+      prompt:
+        file: stages/answer_question.md
+      to: end

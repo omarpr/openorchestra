@@ -258,6 +258,7 @@ impl HarnessWorkspace {
             factory_refresh: None,
             factory_locked_elsewhere: std::collections::HashSet::new(),
             workflows_view: None,
+            schedules_view: None,
             factory_drafts: Default::default(),
             factory_board: Vec::new(),
             factory_snapshots: Default::default(),
@@ -681,6 +682,21 @@ impl HarnessWorkspace {
                 {
                     break;
                 }
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                if view
+                    .update_in(cx, |ws, window, cx| ws.factory_schedules_tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(5))
+                    .await;
             }
         })
         .detach();

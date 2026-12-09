@@ -1550,6 +1550,19 @@ impl HarnessWorkspace {
                 .gap_1p5()
                 .children(e.run.held.clone().map(|reason| text_box("factory-footer-held", reason)))
                 .child(buttons.child(self.render_held_actions(e, "factory-record", hx, cx))),
+            (_, RowAction::Dismiss) => div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(e.run.held.clone().map(|reason| text_box("factory-footer-held", reason)))
+                .child(
+                    buttons.child(self.render_dismiss_held_button(
+                        gpui::SharedString::from(format!("factory-record-dismiss-{run_id}")),
+                        run_id.clone(),
+                        hx,
+                        cx,
+                    )),
+                ),
             (state, RowAction::Retry) => {
                 let failed = matches!(state, RunState::Failed { .. });
                 buttons.child(

@@ -29,9 +29,9 @@ pub(crate) struct BoardEntry {
     /// The task's newest run (for a split idea, the item it is on): the
     /// only one that offers an action.
     pub newest: bool,
-    /// The task is archived: its runs are history. The one action one
-    /// offers is **Mark as done** on a failed run, from its row's menu
-    /// ([`row_mark_done`]).
+    /// The task is archived: its runs are history. The actions one offers
+    /// are **Mark as done** on a failed run from its row's menu
+    /// ([`row_mark_done`]) and **Dismiss** on a held run ([`RowAction::Dismiss`]).
     pub archived: bool,
     /// The workflow the run follows, as far as the board could read it.
     pub workflow: EntryWorkflow,
@@ -66,10 +66,11 @@ pub(crate) type SnapshotCache = HashMap<(String, String), Arc<Blueprint>>;
 
 /// Archived tasks' board entries, by task slug, read once. The app never
 /// loads or moves on an archived task's runs, but for writing a failed one
-/// marked done from its row ([`row_mark_done`]), so they do not change
+/// marked done from its row ([`row_mark_done`]) or clearing a held run's
+/// hold ([`RowAction::Dismiss`]), so they do not change
 /// otherwise while it stays archived; [`load_board`] drops a task's
 /// entries once it is unarchived or gone, and a save of one of its runs
-/// (that mark included) drops them too.
+/// (that mark or dismiss included) drops them too.
 pub(crate) type ArchivedCache = HashMap<String, Vec<BoardEntry>>;
 
 /// Every run of every single-member task, archived ones included (their
@@ -295,9 +296,7 @@ pub(crate) struct ListRow<'a> {
 
 /// The items of idea `idea` among `entries`, in plan order: none unless it
 /// was split ([`super::factory::idea_was_split`]) or is built. Items of a
-/// split whose save never finished are left over, not the idea's. Not
-/// [`super::factory::chain_member_kept`]: that drops a built idea's items,
-/// which the list shows and Restack works on.
+/// split whose save never finished are left over, not the idea's.
 pub(crate) fn idea_items<'a>(entries: &'a [BoardEntry], idea: &BoardEntry) -> Vec<&'a BoardEntry> {
     let split = super::factory::idea_was_split(&idea.run) || idea.run.state == RunState::Completed;
     if idea.run.parent.is_some() || !split {
@@ -1235,6 +1234,10 @@ pub(crate) enum RowAction {
     /// The run completed held at its handoff: **Mark ready**, **Dismiss**
     /// and **Retry**.
     Held,
+    /// The run completed held at its handoff on an archived task: only
+    /// **Dismiss**, clearing the hold on disk without touching git or
+    /// GitHub.
+    Dismiss,
 }
 
 /// Whether `run`'s current attempt is done with a non-empty list of open
@@ -1254,11 +1257,11 @@ pub(crate) fn has_open_questions(bp: Option<&Blueprint>, run: &Run) -> bool {
 }
 
 /// The row's one action; `bp` is the run's workflow; none for a run of an
-/// `archived` task, which is history (a failed one offers only **Mark as
-/// done** from its row's menu, [`row_mark_done`]). `held`: this instance holds the
-/// run's lease, or the run is not loaded here (acting on it then goes
-/// through `factory_load_run`, which refuses when another instance holds
-/// it).
+/// `archived` task, except **Dismiss** on a held run (a failed one offers
+/// only **Mark as done** from its row's menu, [`row_mark_done`]). `held`:
+/// this instance holds the run's lease, or the run is not loaded here
+/// (acting on it then goes through `factory_load_run` or disk lease, which
+/// refuses when another instance holds it).
 pub(crate) fn row_action(
     bp: Option<&Blueprint>,
     run: &Run,
@@ -1266,16 +1269,17 @@ pub(crate) fn row_action(
     newest: bool,
     archived: bool,
 ) -> RowAction {
-    if archived || !held {
+    if !held {
         return RowAction::None;
     }
     // A held run stays the owner's to act on when it is not its task's
     // newest: a held item while a later item of its idea builds, or a run
-    // a later run replaced (offered no Retry, [`held_retry_offered`]).
+    // a later run replaced (offered no Retry, [`held_retry_offered`]). On
+    // an archived task its worktree is gone, so only **Dismiss** stays.
     if run.state == RunState::Completed && run.held.is_some() {
-        return RowAction::Held;
+        return if archived { RowAction::Dismiss } else { RowAction::Held };
     }
-    if !newest {
+    if archived || !newest {
         return RowAction::None;
     }
     match &run.state {
@@ -5216,9 +5220,11 @@ pub(crate) mod tests {
         assert_eq!(full_line(&bp, &r), "Merge risk high");
         // Its actions: Mark ready, Dismiss and Retry, with the lease, on a
         // live task; an item's even while a later item is its task's newest.
+        // On an archived task only Dismiss stays, clearing the hold on disk.
         assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Held);
         assert_eq!(row_action(Some(&bp), &r, false, true, false), RowAction::None);
-        assert_eq!(row_action(Some(&bp), &r, true, true, true), RowAction::None);
+        assert_eq!(row_action(Some(&bp), &r, true, true, true), RowAction::Dismiss);
+        assert_eq!(row_action(Some(&bp), &r, false, true, true), RowAction::None);
         // Replaced by a later run: still Mark ready and Dismiss, no Retry.
         assert_eq!(row_action(Some(&bp), &r, true, false, false), RowAction::Held);
         assert!(!held_retry_offered(&entry(r.clone(), false)));
@@ -5226,10 +5232,12 @@ pub(crate) mod tests {
         r.parent = Some("idea".into());
         r.item = Some(1);
         assert_eq!(row_action(Some(&bp), &r, true, false, false), RowAction::Held);
+        assert_eq!(row_action(Some(&bp), &r, true, false, true), RowAction::Dismiss);
         assert!(held_retry_offered(&entry(r.clone(), false)));
         // Released: no action.
         r.held = None;
         assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&bp), &r, true, true, true), RowAction::None);
     }
 
     #[test]

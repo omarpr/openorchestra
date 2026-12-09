@@ -994,6 +994,7 @@ impl HarnessWorkspace {
     ) {
         // The Workflows page and this view share the center.
         self.take_workflows_view();
+        self.schedules_view = None;
         self.show_center_page_section();
         let opening = self.factory_view.is_none();
         // The task Factory tab on screen goes under the view: what was typed

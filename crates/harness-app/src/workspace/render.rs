@@ -142,6 +142,9 @@ impl Render for HarnessWorkspace {
                         .when(self.workflows_view.is_some(), |d| {
                             d.child(self.render_workflows_view(&hx, window, cx))
                         })
+                        .when(self.schedules_view.is_some(), |d| {
+                            d.child(self.render_schedules_view(&hx, cx))
+                        })
                         .when(
                             !self.center_covered()
                                 && !(self.prefs.diff_open && self.tools_maximized),

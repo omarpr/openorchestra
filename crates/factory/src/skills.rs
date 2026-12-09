@@ -213,15 +213,25 @@ pub fn prepare_skills(worktree: &Path, store: &Path, key: &str) -> io::Result<Pr
     // The key is checked whatever the source, so a bad one fails every
     // launch.
     kept_dir(store, key)?;
+    prepare_allowed_skills(worktree, Some((store, key)))
+}
+
+/// Use the bundled verification template and merge-risk skill when an
+/// autonomous run encounters a verification skill that still needs approval.
+pub fn prepare_bundled_skills(worktree: &Path) -> io::Result<PreparedSkills> {
+    prepare_allowed_skills(worktree, None)
+}
+
+fn prepare_allowed_skills(worktree: &Path, kept: Option<(&Path, &str)>) -> io::Result<PreparedSkills> {
     let skills = skills_dir(worktree);
     let proof = proof_dir(worktree);
     no_links_in_harness(worktree, &[&skills, &skills.join("verify"), &proof])?;
     remove_dir_if_there(&skills)?;
-    let (source, verify, draft) = if let Some(path) = repo_skill(worktree) {
+    let (source, verify, draft) = if let Some(path) = kept.and_then(|_| repo_skill(worktree)) {
         // The repo's own skill is used where it is, with its sibling files.
         (SkillSource::Repo(path.clone()), path, false)
     } else {
-        let (source, text, draft) = match kept_skill(store, key) {
+        let (source, text, draft) = match kept.and_then(|(store, key)| kept_skill(store, key)) {
             Some(kept) => (
                 SkillSource::Kept,
                 fs::read_to_string(&kept.path)?,
