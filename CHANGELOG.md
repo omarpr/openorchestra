@@ -12,6 +12,18 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- A **Write report** stage (`does: write_report`) for Factory workflows and a built-in **Report** workflow: an agent researches a task and writes a Markdown (`.md`) or plain-text (`.txt`) report directly to `~/.openorchestra/reports/<repo>/` without pushing a branch or opening a pull request. The Factory Runs list shows `report saved · <file>` and the run header offers **Read report** to open the saved file.
+
+### Changed
+
+- Polished the Factory Schedules editor and detail view: long text stays inside its bounds without overflowing, the task brief can toggle between Markdown and Plain text (with Write and Preview views) and collapse to a single-line preview, and scheduled run names and times use 12-hour AM/PM format.
+
+### Fixed
+
+- Workflow chat with Claude Code now discovers models and reports errors reliably across machines: it forwards your login-shell environment, falls back to `--safe-mode` when `--permission-mode` isn't supported, shows an inline error and retries when model discovery fails, and surfaces Claude CLI error output instead of failing silently.
+
 ## 1.12.0 - 2026-12-08
 
 ### Added

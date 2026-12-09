@@ -12859,6 +12859,8 @@ mod tests {
         let out = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
+            .env_remove("GIT_EDITOR")
+            .env_remove("GIT_SEQUENCE_EDITOR")
             .output()
             .unwrap();
         assert!(
