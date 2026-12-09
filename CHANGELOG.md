@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.12.1 - 2026-12-09
+
 ### Added
 
 - A **Write report** stage (`does: write_report`) for Factory workflows and a built-in **Report** workflow: an agent researches a task and writes a Markdown (`.md`) or plain-text (`.txt`) report directly to `~/.openorchestra/reports/<repo>/` without pushing a branch or opening a pull request. The Factory Runs list shows `report saved · <file>` and the run header offers **Read report** to open the saved file.
