@@ -212,6 +212,7 @@ pub(crate) fn stage_line(bp: &Blueprint, stage: &str) -> String {
             ForemanJob::OpenPr => "Open PR",
             ForemanJob::WatchCi => "Watch CI",
             ForemanJob::SyncBase => "Sync with base",
+            ForemanJob::WriteReport => "Write report",
         };
         return format!("app · {job}");
     }
@@ -2018,13 +2019,19 @@ mod tests {
         // The earlier "Mine" is replaced by the later: it does not hold the
         // name against the one New Task offers.
         let sources = vec![builtin("Request to PR"), yours("a", "Mine"), yours("b", "Mine")];
-        assert_eq!(names(&sources, 2), ["Autonomous Request to PR", "Request to PR", "Request to Ready PR"]);
+        assert_eq!(
+            names(&sources, 2),
+            ["Autonomous Request to PR", "Report", "Request to PR", "Request to Ready PR"]
+        );
         assert!(shown_problems(&named("Mine"), &sources, 2).errors.is_empty());
         // The replaced one still sees the later one's name.
         assert!(names(&sources, 1).contains(&"Mine".to_string()));
         // Yours named like a built-in replaces it: that name is its own.
         let sources = vec![builtin("Request to Ready PR"), yours("my-pr", "Request to PR")];
-        assert_eq!(names(&sources, 1), ["Autonomous Request to PR", "Request to Ready PR"]);
+        assert_eq!(
+            names(&sources, 1),
+            ["Autonomous Request to PR", "Report", "Request to Ready PR"]
+        );
         assert!(
             shown_problems(&named("Request to PR"), &sources, 1)
                 .errors

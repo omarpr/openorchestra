@@ -643,6 +643,59 @@ pub(crate) fn time_chip(started: &str, duration: Option<&str>) -> String {
     format!("{started} · {short}")
 }
 
+/// Report file produced by a `write_report` foreman stage on a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunReport {
+    pub(crate) path: String,
+    pub(crate) file_name: String,
+    pub(crate) content: Option<String>,
+}
+
+/// The latest report saved by a `write_report` stage of `run`, if any.
+pub(crate) fn saved_report(bp: Option<&Blueprint>, run: &Run) -> Option<RunReport> {
+    let is_write_report = |stage: &str| {
+        bp.and_then(|bp| bp.stage(stage))
+            .is_some_and(|s| s.does == Some(::factory::ForemanJob::WriteReport))
+    };
+    run.attempts.iter().rev().find_map(|a| {
+        let Some(::factory::StageResult::Done { outputs, .. }) = &a.result else {
+            return None;
+        };
+        if bp.is_some() && !is_write_report(&a.stage) {
+            return None;
+        }
+        let path = outputs
+            .get("report_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let file_name = outputs
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| path.clone());
+        let content = outputs
+            .get("report")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(RunReport {
+            path,
+            file_name,
+            content,
+        })
+    })
+}
+
 /// A workflow's name for people. Runs saved before the built-in workflow
 /// was named carry `default`, which is that workflow.
 pub(crate) fn workflow_display_name(name: &str) -> &str {
@@ -685,7 +738,10 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
                     None => format!("PR {state}"),
                 }
             }
-            None => "answered, no change".to_string(),
+            None => match saved_report(bp, run) {
+                Some(report) => format!("report saved · {}", report.file_name),
+                None => "answered, no change".to_string(),
+            },
         },
     }
 }
@@ -5268,5 +5324,27 @@ pub(crate) mod tests {
         assert_eq!(both(&newer), None);
         newer.created_at = "0".into();
         assert_eq!(both(&newer), Some("risk high"));
+    }
+
+    #[test]
+    fn completed_write_report_run_shows_saved_filename_in_row_line() {
+        let bp = Blueprint::builtin_named("Report").unwrap();
+        let mut r = run("r", "1", RunState::Completed);
+        r.attempts.push(attempt(
+            "save_report",
+            "1",
+            done(
+                "end",
+                &[
+                    ("report_path", "/tmp/reports/app/2026-12-09-daily.md"),
+                    ("file_name", "2026-12-09-daily.md"),
+                    ("report", "# Daily\n\nAll good."),
+                ],
+            ),
+        ));
+        assert_eq!(row_line(Some(&bp), &r, 0), "report saved · 2026-12-09-daily.md");
+        let saved = saved_report(Some(&bp), &r).unwrap();
+        assert_eq!(saved.file_name, "2026-12-09-daily.md");
+        assert_eq!(saved.content.as_deref(), Some("# Daily\n\nAll good."));
     }
 }

@@ -40,7 +40,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 - `prompt`: either a plain string, or `file: stages/<stage>.md`. Agent stages should use a file, named after the stage. App stages keep a short prompt inline.
 - `to`: where the run goes next. Either one stage name (`to: implement`) or a list of routes, each `stage:` plus an optional `when:` (words describing the condition, which the agent reads to choose). `end` finishes the run. Every stage needs at least one route.
 - Agent stages only: `agent` (one of `claude-code`, `codex`, `pi`, `antigravity`, `other`; leave out to use the task's agent), `model`, `effort`, `max_rounds`, `split`, `verifies`.
-- App stages only: `does`, one of `deliver` (default), `open_pr`, `watch_ci`, `sync_base`.
+- App stages only: `does`, one of `deliver` (default), `open_pr`, `watch_ci`, `sync_base`, `write_report`.
 
 ## Agent stages
 
@@ -57,6 +57,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 - `open_pr`: pushes the branch and opens a draft pull request. It takes exactly one route, with no `when`.
 - `watch_ci`: waits for the pull request's checks. It needs exactly two routes: one with `when: green` and one with `when: red`. These two words are matched literally.
 - `sync_base`: rebases the branch onto its base branch. It takes one plain route (no `when`), and optionally one more route with a `when` for a rebase that stopped on a conflict. That conflict route must go to an agent stage whose only route leads back to this `sync_base` stage.
+- `write_report`: saves the previous stage's report (`report`, `markdown`, `answer`, `summary`, or an in-worktree `report_path`) as a `.md` or `.txt` file under openOrchestra's reports folder, without pushing or opening a pull request. Optional previous-stage outputs `title`, `filename`, and `format` (`markdown` or `txt`) customize the output. Takes one route (usually `end`).
 
 ## Rules the app's validator enforces
 

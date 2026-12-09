@@ -216,7 +216,10 @@ pub fn set_job(bp: &mut Blueprint, stage: &str, job: ForemanJob) {
                 when: Some("red".to_string()),
             },
         ],
-        ForemanJob::Deliver | ForemanJob::OpenPr | ForemanJob::SyncBase => {
+        ForemanJob::Deliver
+        | ForemanJob::OpenPr
+        | ForemanJob::SyncBase
+        | ForemanJob::WriteReport => {
             let keep =
                 s.to.iter()
                     .find(|r| r.when.is_none())
@@ -428,7 +431,9 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
                     }
                 }
                 // `Deliver` is not written, so the loader lets it branch.
-                job @ ForemanJob::OpenPr if !job_routes_ok(job, &s.to) => {
+                job @ (ForemanJob::OpenPr | ForemanJob::WriteReport)
+                    if !job_routes_ok(job, &s.to) =>
+                {
                     err(bad(problem_takes_one_route(job)))
                 }
                 ForemanJob::SyncBase => {

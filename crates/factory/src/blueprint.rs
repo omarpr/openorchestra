@@ -115,6 +115,9 @@ pub enum ForemanJob {
     WatchCi,
     /// Rebase the branch onto its base branch.
     SyncBase,
+    /// Write the previous stage's report to a Markdown (`.md`) or plain-text
+    /// (`.txt`) file without pushing or opening a pull request.
+    WriteReport,
 }
 
 impl ForemanJob {
@@ -124,6 +127,7 @@ impl ForemanJob {
             ForemanJob::OpenPr => "open_pr",
             ForemanJob::WatchCi => "watch_ci",
             ForemanJob::SyncBase => "sync_base",
+            ForemanJob::WriteReport => "write_report",
         }
     }
 
@@ -150,6 +154,7 @@ impl ForemanJob {
             ForemanJob::OpenPr,
             ForemanJob::WatchCi,
             ForemanJob::SyncBase,
+            ForemanJob::WriteReport,
         ]
         .into_iter()
         .find(|j| j.as_str() == name)
@@ -847,7 +852,12 @@ impl Blueprint {
             &builtin_prompt,
         )
         .expect("built-in autonomous blueprint must parse");
-        vec![Blueprint::builtin(), ready, autonomous]
+        let report = Blueprint::parse(
+            include_str!("../blueprints/report/blueprint.yaml"),
+            &builtin_prompt,
+        )
+        .expect("built-in report blueprint must parse");
+        vec![Blueprint::builtin(), ready, autonomous, report]
     }
 
     /// The built-in blueprint with this name.
@@ -946,6 +956,7 @@ fn builtin_prompt(path: &str) -> std::io::Result<String> {
         "stages/answer_question.md" => include_str!("../blueprints/autonomous/stages/answer_question.md"),
         "stages/autonomous_triage.md" => include_str!("../blueprints/autonomous/stages/autonomous_triage.md"),
         "stages/autonomous_plan.md" => include_str!("../blueprints/autonomous/stages/autonomous_plan.md"),
+        "stages/research.md" => include_str!("../blueprints/report/stages/research.md"),
         other => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1152,10 +1163,32 @@ mod tests {
     #[test]
     fn builtins_are_listed_in_order() {
         let names: Vec<String> = Blueprint::builtins().into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["Request to PR", "Request to Ready PR", "Autonomous Request to PR"]);
+        assert_eq!(
+            names,
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "Autonomous Request to PR",
+                "Report",
+            ]
+        );
         assert_eq!(Blueprint::builtin().name, "Request to PR");
         assert!(Blueprint::builtin_named("Request to Ready PR").is_some());
+        assert!(Blueprint::builtin_named("Report").is_some());
         assert!(Blueprint::builtin_named("nope").is_none());
+    }
+
+    #[test]
+    fn report_builtin_uses_write_report_job() {
+        let bp = Blueprint::builtin_named("Report").unwrap();
+        let research = bp.stage("research").unwrap();
+        assert!(!bp.is_foreman(research));
+        let save = bp.stage("save_report").unwrap();
+        assert!(bp.is_foreman(save));
+        assert_eq!(save.does, Some(ForemanJob::WriteReport));
+        assert_eq!(ForemanJob::WriteReport.as_str(), "write_report");
+        assert!(ForemanJob::WriteReport.outcomes().is_empty());
+        assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
     }
 
     fn ready_pr() -> Blueprint {
@@ -1906,6 +1939,10 @@ mod tests {
     fn verify_stage_is_in_all_builtins() {
         let names = |fields: &[Field]| fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         for bp in Blueprint::builtins() {
+            if bp.name == "Report" {
+                assert_eq!(bp.verify_stage(), None);
+                continue;
+            }
             let ready = bp.name == "Request to Ready PR";
             assert_eq!(bp.verify_stage(), Some("verify"), "{}", bp.name);
             let v = bp.stage("verify").unwrap();
@@ -2041,7 +2078,10 @@ mod tests {
 
     #[test]
     fn the_guarded_builtins_have_a_plan_stage_that_splits() {
-        for bp in Blueprint::builtins().into_iter().filter(|bp| bp.question_stage.is_none()) {
+        for bp in Blueprint::builtins()
+            .into_iter()
+            .filter(|bp| bp.question_stage.is_none() && bp.stage("plan").is_some())
+        {
             let plan = bp.stage("plan").unwrap();
             assert_eq!(plan.split.as_deref(), Some("implement"), "{}", bp.name);
             assert!(plan.approval, "{}", bp.name);
@@ -2110,7 +2150,10 @@ mod tests {
 
     #[test]
     fn prompts_carry_the_reading_list_lines() {
-        for bp in Blueprint::builtins() {
+        for bp in Blueprint::builtins()
+            .into_iter()
+            .filter(|bp| bp.stage("implement").is_some())
+        {
             let implement = &bp.stage("implement").unwrap().prompt;
             for line in [
                 "If the request reports a bug, first write a test that fails because of it, then fix it.",
@@ -2133,7 +2176,10 @@ mod tests {
 
     #[test]
     fn the_plan_prompt_says_not_to_push() {
-        for bp in Blueprint::builtins() {
+        for bp in Blueprint::builtins()
+            .into_iter()
+            .filter(|bp| bp.stage("plan").is_some())
+        {
             let plan = &bp.stage("plan").unwrap().prompt;
             assert!(
                 plan.contains("Do not push and do not open a pull request."),

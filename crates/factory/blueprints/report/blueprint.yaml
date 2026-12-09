@@ -1,0 +1,29 @@
+blueprint:
+  name: Report
+  worker: foreman
+  start:
+    to: research
+  stages:
+    research:
+      about: |-
+        Investigates the repository and request, then drafts a clear Markdown or plain-text report without modifying the repository.
+      worker: builder
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+      outputs: |-
+        title: a short title for the report.
+        filename: optional file name ending in .md or .txt (for example "daily-audit.md"); leave blank for an automatic date-based name.
+        format: markdown or txt (defaults to markdown).
+        report: the full report body in Markdown (or plain text when format is txt).
+      prompt:
+        file: stages/research.md
+      to: save_report
+    save_report:
+      about: |-
+        Done by openOrchestra itself: writes the report to a Markdown or text file under openOrchestra's reports folder without pushing or opening a pull request.
+      worker: foreman
+      does: write_report
+      inputs: |-
+        report: the previous stage's report outputs.
+      prompt: Save the generated report as a .md or .txt file.
+      to: end

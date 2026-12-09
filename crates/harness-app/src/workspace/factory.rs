@@ -5893,6 +5893,7 @@ impl HarnessWorkspace {
                     Some(ForemanJob::OpenPr) => self.run_factory_open_pr(run_id, window, cx),
                     Some(ForemanJob::WatchCi) => self.run_factory_watch_ci(run_id, window, cx),
                     Some(ForemanJob::SyncBase) => self.run_factory_sync_base(run_id, window, cx),
+                    Some(ForemanJob::WriteReport) => self.run_factory_write_report(run_id, window, cx),
                     None => {}
                 }
             }

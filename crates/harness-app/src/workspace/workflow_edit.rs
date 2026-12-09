@@ -514,8 +514,13 @@ pub(crate) fn agent_label(agent: Option<&str>) -> String {
     }
 }
 
-pub(crate) const JOB_CHOICES: [ForemanJob; 4] =
-    [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi, ForemanJob::SyncBase];
+pub(crate) const JOB_CHOICES: [ForemanJob; 5] = [
+    ForemanJob::Deliver,
+    ForemanJob::WriteReport,
+    ForemanJob::OpenPr,
+    ForemanJob::WatchCi,
+    ForemanJob::SyncBase,
+];
 
 /// The **Split into items starting at** choices for agent stage `stage` of
 /// `bp`: none, then every other agent stage, each with whether it is the
@@ -561,6 +566,7 @@ pub(crate) fn job_label(job: ForemanJob) -> &'static str {
         ForemanJob::OpenPr => "Open PR",
         ForemanJob::WatchCi => "Watch CI",
         ForemanJob::SyncBase => "Sync with base",
+        ForemanJob::WriteReport => "Write report",
     }
 }
 
@@ -1069,6 +1075,10 @@ mod tests {
         // Sync with base is a job to pick.
         assert!(JOB_CHOICES.contains(&ForemanJob::SyncBase));
         assert_eq!(job_label(ForemanJob::SyncBase), "Sync with base");
+        assert!(JOB_CHOICES.contains(&ForemanJob::WriteReport));
+        assert_eq!(job_label(ForemanJob::WriteReport), "Write report");
+        assert!(apply_edit(&mut e, EditOp::Job { stage: s("handoff"), job: ForemanJob::WriteReport }));
+        assert_eq!(stage(&e, "handoff").does, Some(ForemanJob::WriteReport));
         assert!(apply_edit(&mut e, EditOp::Job { stage: s("handoff"), job: ForemanJob::SyncBase }));
         assert_eq!(stage(&e, "handoff").does, Some(ForemanJob::SyncBase));
         // The permission level is the workflow's own; the same value is no change.
