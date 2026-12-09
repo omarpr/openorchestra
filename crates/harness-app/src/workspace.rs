@@ -1013,6 +1013,7 @@ pub struct HarnessWorkspace {
     /// (`ui/workflows_view.rs`); never at the same time as the Factory
     /// view. Not persisted.
     workflows_view: Option<ui::workflows_view::WorkflowsView>,
+    schedules_view: Option<ui::factory_schedules::SchedulesView>,
     /// The Factory view's last chosen run and its runs' drafts, kept while
     /// it is closed.
     factory_drafts: ui::factory_view::FactoryDrafts,
@@ -1493,6 +1494,7 @@ mod factory_board;
 mod factory_load;
 mod factory_ci;
 mod factory_queue;
+mod factory_schedules;
 mod factory_trust;
 mod factory_screen;
 mod factory_link;

@@ -340,6 +340,11 @@ impl HarnessWorkspace {
         let kind = default_enabled_agent(&self.prefs);
         let overridden = kind.as_ref().is_some_and(|k| self.has_command_override(k));
         crate::workspace::factory::factory_offered(self.new_task_repos.len(), kind.as_ref(), overridden)
+            || (self.new_task_repos.len() == 1 && self.factory.workflows.iter().any(|workflow| {
+                crate::workspace::factory::fixed_task_agent(workflow).is_some_and(|agent| {
+                    self.workflow_task_agent(&workflow.name, Some(&agent)).is_ok()
+                })
+            }))
     }
 
     /// Tick or untick "Run as factory".
@@ -400,7 +405,12 @@ impl HarnessWorkspace {
     /// task of the kind `create_named` would use: checked before the task
     /// is created, with the closures [`Self::start_factory_run`] uses.
     fn new_task_factory_refusal(&self, workflow: &str) -> Option<String> {
-        let kind = default_enabled_agent(&self.prefs)?;
+        if self.new_task_workflow().and_then(crate::workspace::factory::fixed_task_agent).is_some() {
+            return self.workflow_task_agent(workflow, None).err();
+        }
+        let Some(kind) = default_enabled_agent(&self.prefs).filter(crate::workspace::factory::factory_supported) else {
+            return Some("Choose a workflow with its own agents or set a Factory-compatible default agent.".into());
+        };
         let review = self.new_task.as_ref().and_then(|d| d.review_agent.clone());
         crate::workspace::factory::factory_start_refusal(
             &self.factory.workflows,
@@ -480,6 +490,11 @@ impl HarnessWorkspace {
         // A refusal the review-agent choice on the next step can clear does
         // not stop Next; Create checks the choice made.
         let refusal = self.new_task.as_ref().and_then(|dialog| {
+            // Selecting a workflow on the next step can fix a missing or
+            // incompatible agent. Check the chosen workflow on Create.
+            if self.factory.workflows.iter().any(|bp| crate::workspace::factory::fixed_task_agent(bp).is_some()) {
+                return None;
+            }
             let kind = default_enabled_agent(&self.prefs)?;
             crate::workspace::factory::factory_next_refusal(
                 &self.factory.workflows,
@@ -607,7 +622,10 @@ impl HarnessWorkspace {
             self.create_plain_worktree_named(&repo, &name, branch.as_deref(), window, cx);
             return;
         }
-        let task_id = self.create_named(&name, &brief, &images, branch.as_deref(), window, cx);
+        let blueprint = self.factory.workflows.iter().find(|bp| factory && bp.name == workflow);
+        let agent = blueprint.and_then(crate::workspace::factory::fixed_task_agent);
+        let task_id = self.create_named(&name, &brief, &images, branch.as_deref(), agent,
+            blueprint.is_some_and(|bp| bp.question_stage.is_some()), window, cx);
         // Armed only now, after creation opened the task: a multi-project
         // task's coordinator gets it when Start agents settles which agent
         // it runs, and a single project's first agent tab starts on it. A
@@ -717,12 +735,15 @@ impl HarnessWorkspace {
     /// Create a task from a name, optional brief (and its attached `images`),
     /// and optional branch override. An empty branch uses `feat/{name_slug}`.
     /// Returns the new task's id, or `None` when nothing was created.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_named(
         &mut self,
         name: &str,
         brief: &str,
         images: &[worktrees::Attachment],
         branch: Option<&str>,
+        agent: Option<AgentKind>,
+        setup_in_factory: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
@@ -769,7 +790,7 @@ impl HarnessWorkspace {
             .collect();
 
         // Prefer an enabled local agent; never invent OpenCode when it's off.
-        let agent_kind = default_enabled_agent(&self.prefs).unwrap_or(AgentKind::OpenCode);
+        let agent_kind = agent.or_else(|| default_enabled_agent(&self.prefs)).unwrap_or(AgentKind::OpenCode);
 
         let req = CreateTaskRequest {
             name: name.to_string(),
@@ -832,7 +853,9 @@ impl HarnessWorkspace {
                 );
                 // With its projects' Start with the task switches on, its
                 // environments start once setup succeeds.
-                self.run_visible_setup_hooks(true, window, cx);
+                if !setup_in_factory {
+                    self.run_visible_setup_hooks(true, window, cx);
+                }
                 if multi {
                     self.open_start_specialists(task_id.clone(), cx);
                 }

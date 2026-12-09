@@ -418,9 +418,7 @@ impl HarnessWorkspace {
         }
     }
 
-    /// The Factories panel's switch between its two pages, **Runs** (the
-    /// Factory view) and **Workflows** (the Workflows page): the open page's
-    /// button shows selected, and neither does while no page is open.
+    /// The Factories panel's switch between runs, workflows, and schedules.
     fn factories_switch(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let button = |id: &'static str, label: &'static str, selected: bool| {
             div()
@@ -456,6 +454,10 @@ impl HarnessWorkspace {
                 button("factories-workflows", "Workflows", self.workflows_view.is_some())
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_workflows_view(window, cx))),
             )
+            .child(
+                button("factories-schedules", "Schedules", self.schedules_view.is_some())
+                    .on_click(cx.listener(|ws, _, window, cx| ws.open_schedules_view(window, cx))),
+            )
             .into_any_element()
     }
 
@@ -466,6 +468,8 @@ impl HarnessWorkspace {
             self.render_factory_list(view, hx, cx)
         } else if let Some(view) = &self.workflows_view {
             self.render_workflows_list(view, hx, cx)
+        } else if self.schedules_view.is_some() {
+            self.render_schedules_list(hx, cx)
         } else {
             return None;
         };

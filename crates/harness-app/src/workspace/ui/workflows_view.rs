@@ -395,10 +395,9 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Whether a page (the Factory view or the Workflows page) covers the
-    /// center, and the tool panel with it.
+    /// Whether a Factory page covers the center and its tool panel.
     pub(crate) fn center_covered(&self) -> bool {
-        self.factory_view.is_some() || self.workflows_view.is_some()
+        self.factory_view.is_some() || self.workflows_view.is_some() || self.schedules_view.is_some()
     }
 
     /// Close whichever page covers the center (⌘W, or a tab shortcut);
@@ -409,6 +408,10 @@ impl HarnessWorkspace {
         let was_open = self.center_covered();
         self.close_factory_view(window, cx);
         self.close_workflows_view(window, cx);
+        if self.schedules_view.take().is_some() {
+            self.focus_active_pane(window, cx);
+            cx.notify();
+        }
         if was_open {
             self.rail_after_page_close(cx);
         }
@@ -425,6 +428,7 @@ impl HarnessWorkspace {
     /// workflow as it is on disk now and showing the first.
     pub(crate) fn open_workflows_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.take_factory_view(cx);
+        self.schedules_view = None;
         self.show_center_page_section();
         if self.workflows_view.is_none() {
             // Watched before it is listed: a change made while listing
@@ -2014,13 +2018,13 @@ mod tests {
         // The earlier "Mine" is replaced by the later: it does not hold the
         // name against the one New Task offers.
         let sources = vec![builtin("Request to PR"), yours("a", "Mine"), yours("b", "Mine")];
-        assert_eq!(names(&sources, 2), ["Request to PR", "Request to Ready PR"]);
+        assert_eq!(names(&sources, 2), ["Autonomous Request to PR", "Request to PR", "Request to Ready PR"]);
         assert!(shown_problems(&named("Mine"), &sources, 2).errors.is_empty());
         // The replaced one still sees the later one's name.
         assert!(names(&sources, 1).contains(&"Mine".to_string()));
         // Yours named like a built-in replaces it: that name is its own.
         let sources = vec![builtin("Request to Ready PR"), yours("my-pr", "Request to PR")];
-        assert_eq!(names(&sources, 1), ["Request to Ready PR"]);
+        assert_eq!(names(&sources, 1), ["Autonomous Request to PR", "Request to Ready PR"]);
         assert!(
             shown_problems(&named("Request to PR"), &sources, 1)
                 .errors

@@ -169,6 +169,10 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let now = super::now_stamp();
+        if self.factory.runs.get(run_id).is_some_and(|live| live.blueprint.question_stage.is_some()) {
+            self.fail_factory_run(run_id, note, window, cx);
+            return;
+        }
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
@@ -487,6 +491,9 @@ impl HarnessWorkspace {
     /// picks it, or `None` to wait the limit out.
     fn factory_limit_switch_to(&self, run_id: &str, agent: &AgentKind, until: Option<&str>) -> Option<AgentKind> {
         let live = self.factory.runs.get(run_id)?;
+        if live.blueprint.question_stage.is_some() {
+            return None;
+        }
         let held = held_agents(&holding_runs(self.factory.runs.values(), self.task_store.tasks()));
         // An agent turned off in Settings is not taken.
         let disabled = |kind: &AgentKind| self.prefs.agents.get(kind.as_str()).is_some_and(|p| p.disabled);

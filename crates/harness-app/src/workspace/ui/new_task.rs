@@ -900,6 +900,9 @@ impl HarnessWorkspace {
     fn render_new_task_approvals(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let bp = self.new_task_workflow();
         let rows = bp.map(crate::workspace::factory::approval_rows).unwrap_or_default();
+        if rows.is_empty() {
+            return div();
+        }
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
         let mut col = div().flex().flex_col().gap_0p5().child(field_label_info(
             "Ask me before moving on",

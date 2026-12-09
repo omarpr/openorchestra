@@ -723,6 +723,17 @@ impl Run {
                 format!("stopped after {MAX_ATTEMPTS} stage attempts"),
             );
         }
+        let mut question_inputs = BTreeMap::new();
+        if bp.question_stage.as_deref() == Some(stage_name) {
+            let Some((asking, question)) = self.asked_before_answer_stage(stage_name) else {
+                return self.fail(stage_name, "there is no Factory question to answer".into());
+            };
+            question_inputs.insert("question", question.to_string());
+            question_inputs.insert("asking_stage", asking.stage.clone());
+            let context = asking.inputs.iter().filter(|(key, _)| key.as_str() != "request")
+                .map(|(key, value)| format!("{key}: {value}")).collect::<Vec<_>>().join("\n");
+            question_inputs.insert("context", context);
+        }
         if let Some(limit) = self.round_limit(stage) {
             if self.attempts_of(stage_name) >= limit {
                 return self.fail(
@@ -740,6 +751,8 @@ impl Run {
             let name = field.name.as_str();
             let value = if name == "request" {
                 self.request.clone()
+            } else if let Some(value) = question_inputs.remove(name) {
+                value
             } else if bp.stages.contains_key(name) {
                 self.latest_done_lines(name)
                     .or_else(|| self.inherited.get(name).cloned())
@@ -886,6 +899,26 @@ impl Run {
         }
     }
 
+    fn asked_before_answer_stage(&self, answer_stage: &str) -> Option<(&StageAttempt, &str)> {
+        let asking = self.attempts.iter().rev().find(|attempt| attempt.stage != answer_stage)?;
+        match asking.result.as_ref()? {
+            StageResult::Ask { question } => Some((asking, question)),
+            _ => None,
+        }
+    }
+
+    fn ask(&mut self, bp: &Blueprint, stage: String, question: String, now: &str) -> Step {
+        self.finish_current(StageResult::Ask { question: question.clone() }, now);
+        if let Some(answer_stage) = bp.question_stage.as_deref() {
+            if answer_stage == stage {
+                return self.fail(&stage, format!("the second agent could not answer without more information: {question}"));
+            }
+            return self.begin(bp, answer_stage, now);
+        }
+        self.state = RunState::NeedsYou { stage, question };
+        Step::Park
+    }
+
     pub fn apply_result(&mut self, bp: &Blueprint, result: StageResult, now: &str) -> Step {
         let Some(stage_name) = self.running_stage() else {
             return Step::Park;
@@ -903,6 +936,31 @@ impl Run {
                     Ok(n) => n,
                     Err(problem) => return self.invalid(problem),
                 };
+                if bp.question_stage.as_deref() == Some(&stage_name) {
+                    let Some(answer) = outputs.get("answer").and_then(|a| a.as_str()).filter(|a| !a.trim().is_empty()) else {
+                        return self.invalid("answer must be nonempty text".into());
+                    };
+                    let Some((asking, question)) = self.asked_before_answer_stage(&stage_name) else {
+                        return self.fail(&stage_name, "there is no Factory question to answer".into());
+                    };
+                    let resume_stage = asking.stage.clone();
+                    let previous_note = asking.inputs.get("note").or_else(|| asking.inputs.get("feedback"))
+                        .filter(|note| note.as_str() != "(none)");
+                    let answer_note = exchange_note(question, answer);
+                    let note = previous_note.map_or_else(|| answer_note.clone(), |previous| format!("{previous}\n\n{answer_note}"));
+                    self.finish_current(StageResult::Done { next: Some(resume_stage.clone()), outputs }, now);
+                    self.pending_note = Some(note);
+                    return self.begin(bp, &resume_stage, now);
+                }
+                if bp.question_stage.is_some() {
+                    if let Some(questions) = outputs.get("open_questions") {
+                        match crate::parse_open_questions(questions) {
+                            None => return self.invalid("open_questions must be a JSON list of questions".into()),
+                            Some(list) if !list.is_empty() => return self.ask(bp, stage_name, crate::result::value_text(questions), now),
+                            Some(_) => {}
+                        }
+                    }
+                }
                 // A plan that cannot be split is sent back to the planner
                 // now, not after the owner approved it ([`Run::split`]
                 // checks again).
@@ -918,26 +976,14 @@ impl Run {
                     },
                     now,
                 );
-                if self.needs_approval(stage) {
+                if bp.question_stage.is_none() && self.needs_approval(stage) {
                     self.state = RunState::AwaitingApproval { stage: stage_name };
                     Step::Park
                 } else {
                     self.route(bp, &resolved, now)
                 }
             }
-            StageResult::Ask { question } => {
-                self.finish_current(
-                    StageResult::Ask {
-                        question: question.clone(),
-                    },
-                    now,
-                );
-                self.state = RunState::NeedsYou {
-                    stage: stage_name,
-                    question,
-                };
-                Step::Park
-            }
+            StageResult::Ask { question } => self.ask(bp, stage_name, question, now),
             StageResult::Fail { reason } => {
                 self.finish_current(
                     StageResult::Fail {
@@ -1097,6 +1143,15 @@ impl Run {
             return Step::Park;
         };
         self.park_stalled(cause.question(&stage), None)
+    }
+
+    pub fn workflow_stalled(&mut self, bp: &Blueprint, cause: StallCause, now: &str) -> Step {
+        if bp.question_stage.is_some() {
+            if let Some(stage) = self.running_stage() {
+                return self.fail(&stage, cause.question(&stage));
+            }
+        }
+        self.stalled(cause, now)
     }
 
     /// The running stage stopped with no result, and `question` says why:
@@ -1891,7 +1946,7 @@ impl Run {
         );
         // An app stage marked for approval waits for it after its job, as
         // an agent stage does after its result.
-        if self.needs_approval(stage) {
+        if bp.question_stage.is_none() && self.needs_approval(stage) {
             self.state = RunState::AwaitingApproval { stage: stage_name };
             return Step::Park;
         }
@@ -2039,6 +2094,57 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn autonomous_questions_resume_the_asking_stage_after_reload() {
+        let bp = Blueprint::builtin_named("Autonomous Request to PR").unwrap();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), T);
+        let ask = StageResult::Ask { question: "Which separator?".into() };
+        assert_eq!(run.apply_result(&bp, ask.clone(), T), Step::Start { stage: "answer_question".into(), attempt: 1 });
+        let answer = run.current().unwrap();
+        assert_eq!(answer.inputs["asking_stage"], "triage");
+        assert_eq!(answer.inputs["question"], "Which separator?");
+        assert_eq!(answer.inputs["request"], "Add CSV export");
+        assert_eq!(run.attempts[0].result.as_ref(), Some(&ask));
+        let bp = Blueprint::from_folder(&bp.to_folder()).unwrap();
+        let mut run: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(run.apply_result(&bp, done("end", &[("answer", "Use commas, matching the existing exporter.")]), T), Step::Start { stage: "triage".into(), attempt: 2 });
+        let note = &run.current().unwrap().inputs["note"];
+        assert!(note.contains("Which separator?") && note.contains("Use commas"));
+        assert!(!run.is_asking());
+    }
+
+    #[test]
+    fn autonomous_answer_stage_cannot_ask_for_another_agent() {
+        let bp = Blueprint::builtin_named("Autonomous Request to PR").unwrap();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, StageResult::Ask { question: "Which separator?".into() }, T);
+        let step = run.apply_result(&bp, StageResult::Ask { question: "Which RFC?".into() }, T);
+        assert_eq!(step, Step::Fail);
+        assert!(matches!(run.state, RunState::Failed { stage, reason } if stage == "answer_question" && reason.contains("Which RFC?")));
+    }
+
+    #[test]
+    fn autonomous_spec_questions_route_to_the_second_agent_and_the_run_finishes() {
+        let bp = Blueprint::builtin_named("Autonomous Request to PR").unwrap();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), T);
+        let result = |stage: &str, next: &str, questions: &str| StageResult::Done {
+            next: Some(next.into()),
+            outputs: bp.stage(stage).unwrap().outputs.iter().map(|field| {
+                let value = if field.name == "open_questions" { questions } else { "test output" };
+                (field.name.clone(), value.into())
+            }).collect(),
+        };
+        assert!(matches!(run.apply_result(&bp, result("triage", "spec", "[]"), T), Step::Start { stage, .. } if stage == "spec"));
+        assert!(matches!(run.apply_result(&bp, result("spec", "plan", r#"[{"question":"Which separator?"}]"#), T), Step::Start { stage, .. } if stage == "answer_question"));
+        assert!(matches!(run.apply_result(&bp, done("end", &[("answer", "Use commas.")]), T), Step::Start { stage, .. } if stage == "spec"));
+        for (stage, next) in [("spec", "plan"), ("plan", "implement"), ("implement", "verify")] {
+            assert!(matches!(run.apply_result(&bp, result(stage, next, "[]"), T), Step::Start { stage, .. } if stage == next));
+        }
+        assert_eq!(run.apply_result(&bp, result("verify", "handoff", "[]"), T), Step::Foreman { stage: "handoff".into() });
+        assert_eq!(run.foreman_done(&bp, None, BTreeMap::new(), T), Step::Finish);
+        assert_eq!(run.state, RunState::Completed);
     }
 
     fn triage(next: &str) -> StageResult {

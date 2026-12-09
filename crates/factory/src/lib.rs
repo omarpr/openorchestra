@@ -34,7 +34,7 @@ pub use run::{
     LIMIT_SWITCH_MINUTES,
 };
 pub use skills::{
-    approve_skill, approved_fingerprint, approved_snapshot, discard_skill, kept_skill, prepare_skills, repo_key, repo_skill,
+    approve_skill, approved_fingerprint, approved_snapshot, discard_skill, kept_skill, prepare_bundled_skills, prepare_skills, repo_key, repo_skill,
     save_after_verify, shown_skill, skill_diff, skill_fingerprint, skill_to_review, verify_skill, KeptSkill, PreparedSkills,
     ShownSkill, SkillChange, SkillDiff, SkillReview, SkillSource,
 };

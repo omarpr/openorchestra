@@ -1321,7 +1321,8 @@ impl HarnessWorkspace {
         // Workflows page the panes: the keyboard stays in it.
         if self.focus_factory_reader(window, cx)
             || self.focus_hooks_move(window, cx)
-            || self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
+            || self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx)
+            || self.focus_schedules_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {

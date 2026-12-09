@@ -421,7 +421,7 @@ fn adopt_run(
     // waits for the user's Retry. A CI watch is resumed by the tick instead.
     let interrupted = lease.is_some() && interrupted_on_load(&run, &blueprint);
     if interrupted {
-        run.stalled(StallCause::Interrupted, now);
+        run.workflow_stalled(&blueprint, StallCause::Interrupted, now);
     }
     if lease.is_some()
         && run != before
@@ -958,10 +958,11 @@ fn prepare_verify_launch(
     let fail = |e: &dyn std::fmt::Display| format!("could not prepare the verify skills ({e})");
     let root = repo_root.ok_or_else(|| fail(&"the task's repository is not known"))?;
     let key = ::factory::repo_key(root);
-    if let Some(review) = ::factory::skill_to_review(&live.cwd, store, &key).map_err(|e| fail(&e))? {
-        return Ok(Some(review));
-    }
-    let prepared = ::factory::prepare_skills(&live.cwd, store, &key).map_err(|e| fail(&e))?;
+    let prepared = match ::factory::skill_to_review(&live.cwd, store, &key).map_err(|e| fail(&e))? {
+        Some(_) if live.blueprint.question_stage.is_some() => ::factory::prepare_bundled_skills(&live.cwd),
+        Some(review) => return Ok(Some(review)),
+        None => ::factory::prepare_skills(&live.cwd, store, &key),
+    }.map_err(|e| fail(&e))?;
     let port = free_port().map_err(|e| fail(&e))?;
     if let Some(cur) = live.run.current_mut() {
         cur.inputs
@@ -1230,6 +1231,15 @@ pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> Ag
     }
 }
 
+/// If all agent stages name a concrete agent, the first one is also the
+/// task's agent. A workflow with an inherited or `other` stage needs a default.
+pub(crate) fn fixed_task_agent(bp: &Blueprint) -> Option<AgentKind> {
+    let mut agents = bp.stage_order().into_iter().filter_map(|name| bp.stage(name))
+        .filter(|stage| !bp.is_foreman(stage)).map(|stage| stage.agent.as_deref());
+    let first = agents.next().flatten().filter(|name| *name != "other")?;
+    agents.all(|agent| agent.is_some_and(|name| name != "other")).then(|| AgentKind::from(first))
+}
+
 /// The agent stage `stage` of `run` (following `bp`, on a task of
 /// `task_kind`) launches on, with its flags: the stage's own agent, model
 /// and effort; or, for an attempt moved to another agent at a usage limit,
@@ -1482,6 +1492,9 @@ pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
 /// The start dialog's approval ticks for a blueprint: every stage an agent
 /// runs (not the foreman's own), in running order, with its saved mark.
 pub(crate) fn approval_rows(bp: &Blueprint) -> Vec<(String, bool)> {
+    if bp.question_stage.is_some() {
+        return Vec::new();
+    }
     bp.stage_order()
         .into_iter()
         .filter_map(|name| bp.stage(name))
@@ -3094,14 +3107,16 @@ pub(crate) fn idea_was_split(idea: &Run) -> bool {
 }
 
 /// Whether `run`, among its task's `runs`, belongs: any run that is not an
-/// item, and an item whose idea is there and [`idea_was_split`].
+/// item, and an item whose idea is there and was split ([`idea_was_split`])
+/// or finished after splitting (`Completed`, so a built idea's held or
+/// retried item can still be loaded and acted on).
 pub(crate) fn chain_member_kept(run: &Run, runs: &[Run]) -> bool {
     let Some(parent) = &run.parent else {
         return true;
     };
     runs.iter()
         .find(|r| &r.id == parent)
-        .is_some_and(idea_was_split)
+        .is_some_and(|idea| idea_was_split(idea) || idea.state == RunState::Completed)
 }
 
 /// Repair, on load, a chain whose last transition was only half saved:
@@ -3302,6 +3317,32 @@ pub(crate) fn mark_done_on_disk(
     Ok(DiskMarkDone::Marked)
 }
 
+/// Clear the hold on completed run `run_id` (its runs in `runs_dir`) on
+/// disk: under its lease, which is let go when done, read, released
+/// ([`Run::release_hold`]) and saved. Never loaded into the app, and
+/// nothing in a worktree is touched (works on an archived task's run and on
+/// an item of a built idea).
+pub(crate) fn dismiss_held_on_disk(
+    runs_dir: &Path,
+    run_id: &str,
+) -> std::io::Result<DiskMarkDone> {
+    if !runs_dir.join(run_id).join("run.json").is_file() {
+        return Ok(DiskMarkDone::Unchanged);
+    }
+    let Some(_lease) = lease_run(runs_dir, run_id)? else {
+        return Ok(DiskMarkDone::Elsewhere);
+    };
+    let Some(mut run) = ::factory::load_runs(runs_dir).into_iter().find(|r| r.id == run_id) else {
+        return Ok(DiskMarkDone::Unchanged);
+    };
+    if run.state != RunState::Completed || run.held.is_none() {
+        return Ok(DiskMarkDone::Unchanged);
+    }
+    run.release_hold();
+    ::factory::save_run(runs_dir, &run)?;
+    Ok(DiskMarkDone::Marked)
+}
+
 /// Whether item run `run` may be marked done, its idea's items in `items`
 /// (which may hold other ideas'): only in its turn (every item before it
 /// completed, [`first_open_item`]), so the chain never moves past one
@@ -3362,7 +3403,7 @@ pub(crate) fn chain_building(runs: &[&Run], task_id: &str) -> bool {
             && idea.parent.is_none()
             && match idea.state {
                 RunState::Split { .. } => !chain_built(idea, runs),
-                _ => idea_was_split(idea) && open(),
+                _ => (idea_was_split(idea) || idea.state == RunState::Completed) && open(),
             }
     })
 }
@@ -3384,7 +3425,7 @@ pub(crate) fn chain_current<'a>(runs: &[&'a Run], newest: &'a Run) -> &'a Run {
     }
     // Items left over from an unfinished split: the idea is what waits.
     if let Some(idea) = runs.iter().copied().find(|r| r.id == root)
-        && !idea_was_split(idea)
+        && !(idea_was_split(idea) || idea.state == RunState::Completed)
     {
         return idea;
     }
@@ -4523,6 +4564,15 @@ fn needs_ci_watcher(
     watching_ci(run, bp) && watching != attempts && preparing != attempts
 }
 
+pub(super) struct FactoryStart<'a> {
+    pub task_id: &'a str,
+    pub request: &'a str,
+    pub workflow: &'a str,
+    pub approvals: BTreeMap<String, bool>,
+    pub review_agent: Option<&'a str>,
+    pub scheduled_id: Option<String>,
+}
+
 impl HarnessWorkspace {
     /// Start a factory run of the listed workflow named `workflow` on
     /// `task_id`, for `request`, with `approvals` marking stages that pause
@@ -4541,10 +4591,20 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(task) = self.task_store.get(task_id).cloned() else {
-            self.set_error_note(format!("No task {task_id} to run the factory on."));
+        let launch = FactoryStart { task_id, request, workflow, approvals, review_agent, scheduled_id: None };
+        if let Err(note) = self.launch_factory_run(launch, window, cx) {
+            self.set_error_note(note);
             cx.notify();
-            return;
+        }
+    }
+
+    pub(super) fn launch_factory_run(
+        &mut self, launch: FactoryStart<'_>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let FactoryStart { task_id, request, workflow, approvals, review_agent, scheduled_id } = launch;
+        let scheduled = scheduled_id.is_some();
+        let Some(task) = self.task_store.get(task_id).cloned() else {
+            return Err(format!("No task {task_id} to run the factory on."));
         };
         let Some(blueprint) = self
             .factory
@@ -4553,13 +4613,11 @@ impl HarnessWorkspace {
             .find(|w| w.name == workflow)
             .map(|w| with_review_agent(w, &task.agent_kind, review_agent))
         else {
-            self.set_error_note(format!(
+            return Err(format!(
                 "‘{}’: {}",
                 task.name,
                 unlisted_workflow_note(workflow)
             ));
-            cx.notify();
-            return;
         };
         let agent = agent_display(&task.agent_kind);
         let refusal = if task.members.len() != 1 {
@@ -4595,45 +4653,52 @@ impl HarnessWorkspace {
             })
         });
         if let Some(refusal) = refusal {
-            self.set_error_note(refusal);
-            cx.notify();
-            return;
+            return Err(refusal);
         }
         let member = &task.members[0];
+        let setup = if scheduled || blueprint.question_stage.is_some() {
+            let entry = self.manager.registry.get(&member.worktree_id)
+                .ok_or_else(|| "The task's worktree is missing.".to_string())?;
+            Some(worktrees::HookEnv {
+                repo_root: entry.repo_root.clone(), worktree: member.path.clone(),
+                branch: member.branch.clone(), task_slug: task.slug.clone(),
+                task_id: Some(task.id.clone()), home_worktree: Some(member.path.clone()),
+            })
+        } else {
+            None
+        };
         let now = super::now_stamp();
-        let mut id = new_run_id(&now);
-        let mut n = 2;
-        while self.factory.runs.contains_key(&id) {
-            id = format!("{}-{n}", new_run_id(&now));
-            n += 1;
-        }
+        let id = scheduled_id.unwrap_or_else(|| {
+            let prefix = new_run_id(&now);
+            let mut id = prefix.clone();
+            let mut n = 2;
+            while self.factory.runs.contains_key(&id) {
+                id = format!("{prefix}-{n}");
+                n += 1;
+            }
+            id
+        });
         let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
         let lease = match lease_run(&runs_dir, &id) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
-                self.set_error_note(format!(
+                return Err(format!(
                     "‘{}’: another openOrchestra instance holds factory run {id}.",
                     task.name
                 ));
-                cx.notify();
-                return;
             }
             Err(e) => {
-                self.set_error_note(format!(
+                return Err(format!(
                     "‘{}’: could not start a factory run ({e}).",
                     task.name
                 ));
-                cx.notify();
-                return;
             }
         };
         if let Err(e) = ::factory::save_blueprint_snapshot(&runs_dir, &id, &blueprint) {
-            self.set_error_note(format!(
+            return Err(format!(
                 "‘{}’: could not start a factory run ({e}).",
                 task.name
             ));
-            cx.notify();
-            return;
         }
         // The images as their copies in the worktree, which every stage's
         // agent gets (see `AgentLaunchPrep::resolve`).
@@ -4648,6 +4713,9 @@ impl HarnessWorkspace {
         let mut approvals = approvals;
         lock_split_approvals(&blueprint, &mut approvals);
         let (run, step) = Run::start(&id, &task.id, &request, &blueprint, approvals, &now);
+        // A schedule can recover the link if the app quits before recording it.
+        ::factory::save_run(&runs_dir, &run)
+            .map_err(|e| format!("‘{}’: could not save the factory run ({e}).", task.name))?;
         self.factory.runs.insert(
             id.clone(),
             LiveRun {
@@ -4678,13 +4746,14 @@ impl HarnessWorkspace {
         // Task (the only caller) has just selected the new task, so its set
         // is live on a Shell: it opens on the run instead.
         self.ensure_factory_tab(&task.id, cx);
-        let member_key = a2a_broker::task_member_pane_key(&task.id, &member.worktree_id);
-        self.show_factory_tab(&member_key, window, cx);
-        // New Task starts on this workflow next time.
-        self.prefs.factory_workflow = Some(workflow.to_string());
-        self.save_prefs(cx);
-        self.save_factory_run(&id, cx);
-        self.factory_record_then_start(&id, step, window, cx);
+        if !scheduled {
+            let member_key = a2a_broker::task_member_pane_key(&task.id, &member.worktree_id);
+            self.show_factory_tab(&member_key, window, cx);
+            self.prefs.factory_workflow = Some(workflow.to_string());
+            self.save_prefs(cx);
+        }
+        self.reload_factory_board(cx);
+        self.factory_record_then_start(&id, step, setup, window, cx);
         // Without gh the run can still do its work, but not open its PR:
         // say so now rather than at the handoff. `gh --version` blocks.
         let name = task.name.clone();
@@ -4700,6 +4769,7 @@ impl HarnessWorkspace {
             }
         })
         .detach();
+        Ok(id)
     }
 
     /// Tell the user about each run [`FactoryState::load`] parked as
@@ -5085,12 +5155,18 @@ impl HarnessWorkspace {
             return false;
         }
         let now = super::now_stamp();
+        let tasks_root = self.data_dir.join("tasks");
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return false;
         };
+        let drop_orphans = awaits_split_approval(&live.run, &live.blueprint);
+        let slug = live.task_slug.clone();
         let step = live.run.approve_as_one(&live.blueprint, &now);
         if step == Step::Park {
             return false;
+        }
+        if drop_orphans {
+            remove_idea_items(&::factory::runs_dir(&tasks_root, &slug), run_id);
         }
         let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
         self.save_factory_run(run_id, cx);
@@ -5528,7 +5604,9 @@ impl HarnessWorkspace {
         };
         let works = outcome.works == ::factory::Works::Works;
         let gotchas = outcome.gotchas;
-        let save = repo_root.as_deref().map(|root| SkillSave {
+        // A fallback template can run against an unapproved kept skill.
+        // Keep autonomous verification from editing that skill's contents.
+        let save = repo_root.as_deref().filter(|_| live.blueprint.question_stage.is_none()).map(|root| SkillSave {
             store,
             key: ::factory::repo_key(root),
             source: live.skills.as_ref().map(|s| s.source.clone()),
@@ -6417,9 +6495,8 @@ impl HarnessWorkspace {
         }
         match gone_step(answer.as_deref(), alive) {
             GoneAction::Stall(cause) => {
-                live.run.stalled(cause, &now);
-                self.factory_parked(run_id, cx);
-                self.factory_drain_queue(window, cx);
+                let step = live.run.workflow_stalled(&live.blueprint, cause, &now);
+                self.apply_factory_step(run_id, step, window, cx);
             }
             GoneAction::AnswerFresh { close_tab } => {
                 let text = answer.unwrap_or_default();
@@ -6672,24 +6749,38 @@ impl HarnessWorkspace {
 
     /// A new run `run_id` records its worktree's own git config
     /// ([`current_git_config`], read off the UI thread) before `step`, its
-    /// first, is done: its stages and jobs are all checked against it.
+    /// first, is done: its stages and jobs are all checked against it. For
+    /// scheduled and autonomous tasks this also runs approved setup first.
     /// Meanwhile nothing launches, and the tick starts no CI watch (the
     /// attempt reads as being prepared). A config that can't be read fails
     /// the run with the note; a run that moved meanwhile (Stop) is left as
     /// it is.
-    fn factory_record_then_start(&mut self, run_id: &str, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+    fn factory_record_then_start(
+        &mut self, run_id: &str, step: Step, setup: Option<worktrees::HookEnv>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let data_dir = self.data_dir.clone();
+        let setup_task = setup.as_ref().and_then(|env| env.task_id.clone());
+        let repo_name = self.factory_member(run_id).map(|member| member.repo.clone());
         let repo_root = self.factory_repo_root(run_id);
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
         let attempts = live.run.attempts.len();
         let state = live.run.state.clone();
+        let autonomous = live.blueprint.question_stage.is_some();
         live.preparing = Some(attempts);
         let cwd = live.cwd.clone();
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let read = cx
-                .background_spawn(async move { current_git_config(repo_root.as_deref(), &cwd) })
+                .background_spawn(async move {
+                    let config = current_git_config(repo_root.as_deref(), &cwd)?;
+                    if let Some((env, repo)) = setup.zip(repo_name) {
+                        super::factory_schedules::run_factory_setup(&data_dir, &repo, env)?;
+                    }
+                    Ok::<_, String>(config)
+                })
                 .await;
             view.update_in(cx, |ws, window, cx| {
                 let Some(live) = ws.factory.runs.get_mut(&run_id) else {
@@ -6705,6 +6796,17 @@ impl HarnessWorkspace {
                     Ok(config) => {
                         live.run.git_config = Some(config);
                         ws.save_factory_run(&run_id, cx);
+                        if let Some(task) = setup_task.as_deref().and_then(|id| ws.task_store.get(id)).cloned() {
+                            let mut repos = ws.env_autostart_members(&task);
+                            if autonomous {
+                                repos.retain(|repo| {
+                                    task.members.iter().find(|member| &member.repo == repo)
+                                        .and_then(|member| ws.manager.registry.get(&member.worktree_id))
+                                        .is_some_and(|entry| worktrees::HooksConfig::load_trusted(&entry.repo_root, &ws.data_dir, repo).is_ok())
+                                });
+                            }
+                            ws.env_autostart(&task.id, repos, task_env::SetupOutcome::Exited(0), None, window, cx);
+                        }
                         ws.apply_factory_step(&run_id, step, window, cx);
                     }
                     Err(note) => ws.fail_factory_run(&run_id, &note, window, cx),
@@ -6717,6 +6819,9 @@ impl HarnessWorkspace {
 
     pub(super) fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
         let member = self.factory_member(run_id)?;
+        if let Some(entry) = self.manager.registry.get(&member.worktree_id) {
+            return Some(entry.repo_root.clone());
+        }
         self.data
             .repos
             .iter()
@@ -7100,7 +7205,7 @@ impl HarnessWorkspace {
                 Some(live.run.apply_result(bp, result, &now))
             }
             (TickDecision::Apply, Some(Err(e))) => Some(live.run.apply_unreadable(&e, &now)),
-            (TickDecision::Park(cause), _) => Some(live.run.stalled(cause, &now)),
+            (TickDecision::Park(cause), _) => Some(live.run.workflow_stalled(bp, cause, &now)),
             (TickDecision::Nudge, _) => {
                 if let Some(cur) = live.run.current_mut() {
                     cur.nudges += 1;
@@ -9043,6 +9148,7 @@ mod tests {
             [
                 "Request to PR",
                 "Request to Ready PR",
+                "Autonomous Request to PR",
                 "broken",
                 "Mine",
                 "blueprint.yaml"
@@ -9050,12 +9156,13 @@ mod tests {
         );
         assert!(matches!(sources[0].origin, Origin::Builtin));
         assert!(matches!(sources[1].origin, Origin::Builtin));
-        assert!(matches!(&sources[2].origin, Origin::Folder(dir) if *dir == broken));
-        assert!(sources[2].workflow.is_err());
-        assert!(matches!(&sources[3].origin, Origin::Folder(dir) if *dir == mine));
-        assert_eq!(sources[3].workflow.as_ref().unwrap().name, "Mine");
-        assert!(matches!(&sources[4].origin, Origin::Legacy(dir) if *dir == factory_dir));
-        assert!(sources[4].workflow.is_err());
+        assert!(matches!(sources[2].origin, Origin::Builtin));
+        assert!(matches!(&sources[3].origin, Origin::Folder(dir) if *dir == broken));
+        assert!(sources[3].workflow.is_err());
+        assert!(matches!(&sources[4].origin, Origin::Folder(dir) if *dir == mine));
+        assert_eq!(sources[4].workflow.as_ref().unwrap().name, "Mine");
+        assert!(matches!(&sources[5].origin, Origin::Legacy(dir) if *dir == factory_dir));
+        assert!(sources[5].workflow.is_err());
         assert!(sources.iter().all(|s| !s.replaces_builtin));
     }
 
@@ -9099,14 +9206,14 @@ mod tests {
         let sources = load_workflows(data.path());
         assert_eq!(
             labels(&sources),
-            ["Request to Ready PR", "Request to PR"],
+            ["Request to Ready PR", "Autonomous Request to PR", "Request to PR"],
             "the built-in Request to PR is not listed beside yours"
         );
-        assert!(matches!(&sources[1].origin, Origin::Folder(dir) if *dir == mine));
-        assert!(sources[1].replaces_builtin);
+        assert!(matches!(&sources[2].origin, Origin::Folder(dir) if *dir == mine));
+        assert!(sources[2].replaces_builtin);
         assert!(!sources[0].replaces_builtin);
         assert!(
-            sources[1]
+            sources[2]
                 .workflow
                 .as_ref()
                 .unwrap()
@@ -9131,6 +9238,7 @@ mod tests {
             [
                 "Request to PR",
                 "Request to Ready PR",
+                "Autonomous Request to PR",
                 "Mine",
                 "Other",
                 "Legacy"
@@ -9157,6 +9265,7 @@ mod tests {
             labels(&sources),
             [
                 "Request to Ready PR",
+                "Autonomous Request to PR",
                 "Mine",
                 "Other",
                 "Mine",
@@ -9190,7 +9299,7 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "Mine"]
+            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "Mine"]
         );
         assert!(
             workflows[0].stage("build").is_some(),
@@ -9224,7 +9333,7 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "Mine"]
+            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "Mine"]
         );
         let later = root.join("b").join("blueprint.yaml");
         assert_eq!(
@@ -9245,7 +9354,7 @@ mod tests {
         let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
-            ["Request to PR", "Request to Ready PR", "mine"]
+            ["Request to PR", "Request to Ready PR", "Autonomous Request to PR", "mine"]
         );
         assert!(warnings.is_empty(), "{warnings:?}");
 
@@ -15889,6 +15998,78 @@ esac"#;
             "PR #212 draft · risk high · proof ✓"
         );
         assert_eq!(factory_board::group_of(&r), factory_board::Group::Done);
+    }
+
+    #[test]
+    fn dismiss_held_on_disk_clears_hold_under_lease_and_respects_other_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs_dir = dir.path().join("runs");
+        std::fs::create_dir(&runs_dir).unwrap();
+        let mut r = held_run();
+        r.id = "idea-item-03".into();
+        r.parent = Some("idea".into());
+        r.item = Some(3);
+        ::factory::save_run(&runs_dir, &r).unwrap();
+
+        // Missing run: unchanged, and creates no folder.
+        assert_eq!(dismiss_held_on_disk(&runs_dir, "missing").unwrap(), DiskMarkDone::Unchanged);
+        assert!(!runs_dir.join("missing").exists());
+
+        // Held by another instance: refused, untouched on disk.
+        let other = lease_run(&runs_dir, &r.id).unwrap().unwrap();
+        assert_eq!(dismiss_held_on_disk(&runs_dir, &r.id).unwrap(), DiskMarkDone::Elsewhere);
+        let still_held = ::factory::load_runs(&runs_dir).into_iter().find(|x| x.id == r.id).unwrap();
+        assert_eq!(still_held.held.as_deref(), Some(::factory::HOLD_RISK_HIGH));
+        drop(other);
+
+        // Free lease: cleared and saved, still completed.
+        assert_eq!(dismiss_held_on_disk(&runs_dir, &r.id).unwrap(), DiskMarkDone::Marked);
+        let cleared = ::factory::load_runs(&runs_dir).into_iter().find(|x| x.id == r.id).unwrap();
+        assert_eq!(cleared.held, None);
+        assert_eq!(cleared.state, RunState::Completed);
+        assert_eq!(factory_board::group_of(&cleared), factory_board::Group::Done);
+
+        // Already cleared: unchanged.
+        assert_eq!(dismiss_held_on_disk(&runs_dir, &r.id).unwrap(), DiskMarkDone::Unchanged);
+    }
+
+    #[test]
+    fn a_built_ideas_held_or_retried_item_stays_kept_and_followed() {
+        let (mut idea, mut items) = split_chain(3);
+        for item in &mut items {
+            item.state = RunState::Completed;
+        }
+        items[2].held = Some(::factory::HOLD_RISK_HIGH.into());
+        idea.state = RunState::Completed;
+
+        let mut all = vec![idea.clone()];
+        all.extend(items.clone());
+        // Built idea's items belong to the chain so on-demand actions
+        // (Mark ready, Dismiss, Retry) can load them after restart/restore.
+        assert!(chain_member_kept(&all[3], &all));
+
+        // While all items are completed, chain_current follows the idea and
+        // chain_building is false.
+        let refs: Vec<&Run> = all.iter().collect();
+        assert_eq!(chain_current(&refs, refs.last().unwrap()).id, idea.id);
+        assert!(!chain_building(&refs, &idea.task_id));
+
+        // Once the held item is retried and runs again, chain_current and
+        // chain_building follow it, and resumable_runs keeps it across restarts.
+        all[3].held = None;
+        all[3].state = RunState::Running { stage: "verify".into() };
+        let refs: Vec<&Run> = all.iter().collect();
+        assert_eq!(chain_current(&refs, refs.last().unwrap()).id, items[2].id);
+        assert!(chain_building(&refs, &idea.task_id));
+
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        save_runs(&tasks_root, "t", &all);
+        let loaded: Vec<String> = resumable_runs(&tasks_root, &[task("t", 1, false)])
+            .into_iter()
+            .map(|(_, r)| r.id)
+            .collect();
+        assert!(loaded.contains(&items[2].id), "retried item of a built idea must survive restart: {loaded:?}");
     }
 
     #[test]

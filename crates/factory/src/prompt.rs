@@ -60,6 +60,13 @@ pub fn render_stage_prompt(
         out.push_str(&format!("\n### note\n\n{note}\n"));
     }
 
+    let question_guidance = if bp.question_stage.as_deref() == Some(&attempt.stage) {
+        "Return a concrete answer with `done`, or use `fail` if you cannot answer within the brief. openOrchestra returns the answer to the asking stage."
+    } else if bp.question_stage.is_some() {
+        "Use `ask` for a decision needed before moving on, including any unresolved choices you would otherwise leave in `open_questions`. Include the relevant options. openOrchestra sends the question to a second agent and restarts this stage with its answer in the note."
+    } else {
+        "Use \"ask\" only when you cannot go on without the requester's decision."
+    };
     out.push_str(&format!(
         r#"
 ## When you finish
@@ -74,7 +81,7 @@ Write the file once, when you are finished. openOrchestra reads it to start the 
     {{"status": "ask", "question": "<what you need from the requester>"}}
     {{"status": "fail", "reason": "<why this stage cannot be done>"}}
 
-Use "ask" only when you cannot go on without the requester's decision.
+{question_guidance}
 "#,
         result_path.display()
     ));

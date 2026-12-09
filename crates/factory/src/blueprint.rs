@@ -40,6 +40,9 @@ pub struct Blueprint {
     /// How much the workflow's agents may do without asking.
     #[serde(default)]
     pub permissions: Permissions,
+    /// Optional agent stage used for an `ask` before restarting the asking stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_stage: Option<String>,
 }
 
 /// The permission level of a workflow's agents: `Guarded` launches them as
@@ -242,6 +245,8 @@ struct RawBlueprint {
     stages: BTreeMap<String, RawStage>,
     #[serde(default, skip_serializing_if = "Permissions::is_guarded")]
     permissions: Permissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question_stage: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -680,12 +685,28 @@ impl Blueprint {
                 });
             }
         }
+        if let Some(name) = &raw.question_stage {
+            let valid = raw.permissions == Permissions::Unattended && name != &raw.start.to
+                && stages.get(name).is_some_and(|stage| {
+                    stage.worker != raw.worker && !stage.verifies
+                        && stage.to.len() == 1 && stage.to[0].stage == END
+                        && stage.inputs.iter().any(|f| f.name == "question")
+                        && stage.outputs.iter().any(|f| f.name == "answer")
+                }) && stages.values().all(|stage| !stage.approval && stage.to.iter().all(|route| &route.stage != name));
+            if !valid {
+                return Err(BlueprintError::BadStageKey {
+                    stage: name.clone(),
+                    problem: "question_stage requires an unattended workflow without approval gates and a separate agent stage with a question input, an answer output and only an end route".into(),
+                });
+            }
+        }
         Ok(Blueprint {
             name: raw.name,
             worker: raw.worker,
             start: raw.start.to,
             stages,
             permissions: raw.permissions,
+            question_stage: raw.question_stage,
         })
     }
 
@@ -765,6 +786,7 @@ impl Blueprint {
                 },
                 stages,
                 permissions: self.permissions,
+                question_stage: self.question_stage.clone(),
             },
         };
         let yaml = serde_yaml_ng::to_string(&file).expect("a blueprint always serializes");
@@ -820,7 +842,12 @@ impl Blueprint {
             &builtin_prompt,
         )
         .expect("built-in ready-pr blueprint must parse");
-        vec![Blueprint::builtin(), ready]
+        let autonomous = Blueprint::parse(
+            include_str!("../blueprints/autonomous/blueprint.yaml"),
+            &builtin_prompt,
+        )
+        .expect("built-in autonomous blueprint must parse");
+        vec![Blueprint::builtin(), ready, autonomous]
     }
 
     /// The built-in blueprint with this name.
@@ -873,7 +900,7 @@ impl Blueprint {
     }
 
     /// Stage names breadth-first from `start` over `to` targets, in route
-    /// order, each once, without `END`.
+    /// order, each once, without `END`. The optional answer stage comes last.
     pub fn stage_order(&self) -> Vec<&str> {
         let mut order: Vec<&str> = Vec::new();
         let mut queue: VecDeque<&str> = VecDeque::new();
@@ -888,6 +915,11 @@ impl Blueprint {
             order.push(stage.name.as_str());
             for r in &stage.to {
                 queue.push_back(r.stage.as_str());
+            }
+        }
+        if let Some(stage) = self.question_stage.as_deref().and_then(|name| self.stage(name)) {
+            if !order.contains(&stage.name.as_str()) {
+                order.push(stage.name.as_str());
             }
         }
         order
@@ -911,6 +943,9 @@ fn builtin_prompt(path: &str) -> std::io::Result<String> {
         "stages/resolve_conflicts.md" => {
             include_str!("../blueprints/ready-pr/stages/resolve_conflicts.md")
         }
+        "stages/answer_question.md" => include_str!("../blueprints/autonomous/stages/answer_question.md"),
+        "stages/autonomous_triage.md" => include_str!("../blueprints/autonomous/stages/autonomous_triage.md"),
+        "stages/autonomous_plan.md" => include_str!("../blueprints/autonomous/stages/autonomous_plan.md"),
         other => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1115,9 +1150,9 @@ mod tests {
     }
 
     #[test]
-    fn builtins_are_request_to_pr_then_request_to_ready_pr() {
+    fn builtins_are_listed_in_order() {
         let names: Vec<String> = Blueprint::builtins().into_iter().map(|b| b.name).collect();
-        assert_eq!(names, ["Request to PR", "Request to Ready PR"]);
+        assert_eq!(names, ["Request to PR", "Request to Ready PR", "Autonomous Request to PR"]);
         assert_eq!(Blueprint::builtin().name, "Request to PR");
         assert!(Blueprint::builtin_named("Request to Ready PR").is_some());
         assert!(Blueprint::builtin_named("nope").is_none());
@@ -1712,7 +1747,7 @@ mod tests {
     fn permissions_default_to_guarded() {
         assert_eq!(Permissions::default(), Permissions::Guarded);
         assert_eq!(Blueprint::builtin().permissions, Permissions::Guarded);
-        for bp in Blueprint::builtins() {
+        for bp in Blueprint::builtins().into_iter().filter(|bp| bp.question_stage.is_none()) {
             assert_eq!(bp.permissions, Permissions::Guarded);
             // Guarded is not written, so old files and hashes are unchanged.
             assert!(!bp.to_yaml().contains("permissions"));
@@ -1868,7 +1903,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_stage_is_in_both_builtins() {
+    fn verify_stage_is_in_all_builtins() {
         let names = |fields: &[Field]| fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         for bp in Blueprint::builtins() {
             let ready = bp.name == "Request to Ready PR";
@@ -1877,7 +1912,7 @@ mod tests {
             assert!(v.verifies && !bp.is_foreman(v));
             assert_eq!(v.max_rounds, Some(3));
             assert_eq!(v.effort.as_deref(), Some("high"));
-            assert_eq!(v.agent, None);
+            assert_eq!(v.agent.as_deref(), bp.question_stage.is_some().then_some("claude-code"));
             assert!(v.about.is_some());
             assert_eq!(
                 names(&v.outputs),
@@ -2005,8 +2040,8 @@ mod tests {
     }
 
     #[test]
-    fn both_builtins_have_a_plan_stage_that_splits() {
-        for bp in Blueprint::builtins() {
+    fn the_guarded_builtins_have_a_plan_stage_that_splits() {
+        for bp in Blueprint::builtins().into_iter().filter(|bp| bp.question_stage.is_none()) {
             let plan = bp.stage("plan").unwrap();
             assert_eq!(plan.split.as_deref(), Some("implement"), "{}", bp.name);
             assert!(plan.approval, "{}", bp.name);
