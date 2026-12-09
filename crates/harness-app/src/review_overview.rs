@@ -155,6 +155,23 @@ impl ReviewCli {
         Ok(Some(file))
     }
 
+    /// Forward the CLI's config-directory env var from the user's login shell
+    /// when this process was launched without one (e.g. Finder on macOS) and
+    /// does not already set it.
+    pub(crate) fn apply_login_env(self, command: &mut Command) {
+        let var = match self {
+            Self::ClaudeCode => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+            Self::Pi => "PI_CODING_AGENT_DIR",
+            Self::Grok => return,
+        };
+        if std::env::var_os(var).is_none()
+            && let Some(value) = crate::login_env::login_shell_var(var)
+        {
+            command.env(var, value);
+        }
+    }
+
     fn command(self, cwd: &Path, model: Option<&str>, run: &RunControl) -> Result<Command, String> {
         let program = self.program();
         let path = agent_runtime::resolve_on_path(program)
@@ -163,6 +180,7 @@ impl ReviewCli {
         // sh wrapper is "not a valid Win32 application", its .cmd/.exe is.
         let path = os_compat::Os::CURRENT.direct_launcher(&path);
         let mut command = os_compat::process::command(&path);
+        self.apply_login_env(&mut command);
         command.current_dir(cwd);
         match self {
             Self::Codex => {
@@ -213,6 +231,23 @@ impl ReviewCli {
     }
 }
 
+pub(crate) fn with_claude_upgrade_hint(cli: ReviewCli, error: String) -> String {
+    if cli == ReviewCli::ClaudeCode && claude_unknown_safety_flag(&error) {
+        return format!(
+            "{error} Update Claude Code (`claude update`) to a newer version that supports these flags."
+        );
+    }
+    error
+}
+
+pub(crate) fn claude_unknown_safety_flag(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    (lower.contains("unknown option") || lower.contains("unexpected argument"))
+        && ["--safe-mode", "--restricted", "--permission-prompts"]
+            .iter()
+            .any(|flag| lower.contains(flag))
+}
+
 pub(crate) fn codex_mcp_servers(
     program: &Path,
     cwd: &Path,
@@ -226,6 +261,7 @@ pub(crate) fn codex_mcp_servers(
     // An empty mcp_servers table merges with the user's existing servers.
     // Disable each configured server without replacing the user's model/auth config.
     let mut command = os_compat::process::command(program);
+    ReviewCli::Codex.apply_login_env(&mut command);
     command
         .current_dir(cwd)
         .args(["--disable", "plugins", "mcp", "list", "--json"]);
@@ -589,8 +625,9 @@ impl ReviewRequest {
             let prompt_file = self.preferences.cli.attach_prompt(&mut command, &prompt)?;
             let input = prompt_file.is_none().then_some(prompt.as_bytes());
             let output = run.capture(&mut command, input, 64 * 1024)?;
-            let answer =
-                output.checked(&format!("{} overview", self.preferences.cli.label()), true)?;
+            let answer = output
+                .checked(&format!("{} overview", self.preferences.cli.label()), true)
+                .map_err(|err| with_claude_upgrade_hint(self.preferences.cli, err))?;
             let answer = answer.text();
             if answer.trim().is_empty() {
                 return Err(format!(

@@ -512,8 +512,13 @@ impl HarnessWorkspace {
         let Some(cli) = model_cli(agent.as_deref()) else {
             return;
         };
-        if self.review_model_catalogs.contains_key(&cli) {
-            return;
+        match self.review_model_catalogs.get(&cli) {
+            Some(ModelCatalog::Ready(_) | ModelCatalog::Loading) => return,
+            Some(ModelCatalog::Failed(_)) => {
+                self.load_review_model_catalog(cli, cx);
+                return;
+            }
+            None => {}
         }
         match crate::review_overview::models::read_cache(&self.state_dir, cli) {
             Some(models) => {

@@ -198,12 +198,21 @@ pub(crate) struct Capture {
 impl Capture {
     pub(crate) fn checked(self, operation: &str, reject_truncated: bool) -> Result<Self, String> {
         if !self.status.success() {
-            let detail = String::from_utf8_lossy(&self.stderr);
-            let detail = detail.trim();
-            if detail.is_empty() {
-                return Err(format!("{operation} failed ({}).", self.status));
+            let stderr = String::from_utf8_lossy(&self.stderr);
+            let detail = stderr.trim();
+            if !detail.is_empty() {
+                return Err(format!("{operation} failed. {detail}"));
             }
-            return Err(format!("{operation} failed. {detail}"));
+            // Some CLIs (notably `claude --print`) write usage, auth, and
+            // option errors to stdout while leaving stderr empty.
+            let stdout = String::from_utf8_lossy(&self.bytes);
+            let detail = stdout.trim();
+            if !detail.is_empty() {
+                let snippet: String = detail.chars().take(600).collect();
+                let suffix = if detail.chars().count() > 600 { "…" } else { "" };
+                return Err(format!("{operation} failed. {snippet}{suffix}"));
+            }
+            return Err(format!("{operation} failed ({}).", self.status));
         }
         if reject_truncated && self.truncated {
             return Err(format!("{operation} exceeded the output limit."));
@@ -302,5 +311,24 @@ mod tests {
         let result = run.capture(&mut command, None, 100);
         assert_eq!(result.err().as_deref(), Some("The operation timed out."));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_falls_back_to_stdout_when_stderr_is_empty() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'monthly spend limit reached\\n'; exit 1"]);
+        let run = RunControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled_text: "Cancelled.",
+        };
+        let err = run
+            .capture(&mut command, None, 1024)
+            .unwrap()
+            .checked("Claude Code chat", true)
+            .err()
+            .unwrap();
+        assert_eq!(err, "Claude Code chat failed. monthly spend limit reached");
     }
 }

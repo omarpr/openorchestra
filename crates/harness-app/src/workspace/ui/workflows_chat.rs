@@ -856,6 +856,12 @@ impl HarnessWorkspace {
         }
         self.prefs.workflow_chat.cli = Some(cli);
         save_prefs_to(&self.prefs_path, &self.prefs);
+        if !self.review_model_catalogs.contains_key(&cli)
+            && let Some(models) = crate::review_overview::models::read_cache(&self.state_dir, cli)
+        {
+            self.review_model_catalogs
+                .insert(cli, ModelCatalog::Ready(models));
+        }
         if let Some(view) = self.workflows_view.as_mut() {
             view.picker_open = None;
         }
@@ -884,13 +890,18 @@ impl HarnessWorkspace {
     }
 
     /// The Model dropdown opened: the agent's models from the last catalog
-    /// stored, else asked of the CLI.
+    /// stored, else asked of the CLI. Reopening after a failure retries.
     fn workflow_chat_models_opened(&mut self, cx: &mut Context<Self>) {
         let Some(cli) = self.workflow_chat_cli() else {
             return;
         };
-        if self.review_model_catalogs.contains_key(&cli) {
-            return;
+        match self.review_model_catalogs.get(&cli) {
+            Some(ModelCatalog::Ready(_) | ModelCatalog::Loading) => return,
+            Some(ModelCatalog::Failed(_)) => {
+                self.load_review_model_catalog(cli, cx);
+                return;
+            }
+            None => {}
         }
         match crate::review_overview::models::read_cache(&self.state_dir, cli) {
             Some(models) => {
@@ -964,6 +975,12 @@ impl HarnessWorkspace {
         let running = view.chat.running.is_some();
         let ready = matches!(state, PanelState::Ready { .. });
         let cli = self.workflow_chat_cli();
+        let model_error = cli
+            .and_then(|cli| self.review_model_catalogs.get(&cli))
+            .and_then(|catalog| match catalog {
+                ModelCatalog::Failed(why) => Some(why.clone()),
+                _ => None,
+            });
         let header = div()
             .flex()
             .flex_col()
@@ -1007,6 +1024,14 @@ impl HarnessWorkspace {
                     .child(div().flex_1().min_w_0().child(self.chat_cli_picker(view, cli, hx, cx)))
                     .child(div().flex_1().min_w_0().child(self.chat_model_picker(view, cli, hx, cx))),
             )
+            .children(model_error.map(|why| {
+                div()
+                    .id("workflows-chat-model-error")
+                    .text_xs()
+                    .text_color(hx.amber)
+                    .tooltip(tip(why.clone()))
+                    .child(why)
+            }))
             .child(self.chat_project_picker(view, hx, cx));
         let can_undo = ready && !running && !view.chat.undo.is_empty();
         let undo_at = undo_link_at(&view.chat.undo, can_undo);
@@ -1363,7 +1388,12 @@ impl HarnessWorkspace {
                     cx.notify();
                 }
             }));
-        col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Left))
+        let align = if id == MODEL_PICKER {
+            crate::workspace::DropAlign::Right
+        } else {
+            crate::workspace::DropAlign::Left
+        };
+        col.child(crate::workspace::dropdown(list, align))
             .into_any_element()
     }
 }

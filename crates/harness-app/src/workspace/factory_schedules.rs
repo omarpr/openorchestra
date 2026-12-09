@@ -262,6 +262,10 @@ fn run_id_for(schedule: u64, occurrence: u64) -> String {
     format!("schedule-{schedule}-{occurrence}")
 }
 
+fn scheduled_run_name(schedule_name: &str, now: chrono::DateTime<Local>) -> String {
+    format!("{schedule_name} · {}", now.format("%b %-d, %-I:%M %p"))
+}
+
 fn scheduled_task_request(
     spec: &ScheduleSpec,
     repo_name: &str,
@@ -271,7 +275,7 @@ fn scheduled_task_request(
 ) -> CreateTaskRequest {
     let branch = branch_for(schedule, occurrence);
     CreateTaskRequest {
-        name: format!("{} · {}", spec.name, Local::now().format("%b %d %H:%M")),
+        name: scheduled_run_name(&spec.name, Local::now()),
         slug: branch.replace('/', "-"),
         home_repo: repo_name.to_string(),
         members: vec![CreateTaskMember {
@@ -600,6 +604,26 @@ mod tests {
             cadence,
             time: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn scheduled_run_name_uses_12_hour_ampm_time() {
+        let pm = Local
+            .from_local_datetime(&date(9, 14, 30))
+            .earliest()
+            .unwrap();
+        assert_eq!(
+            scheduled_run_name("Dependency audit", pm),
+            "Dependency audit · Dec 9, 2:30 PM"
+        );
+        let midnight = Local
+            .from_local_datetime(&date(9, 0, 5))
+            .earliest()
+            .unwrap();
+        assert_eq!(
+            scheduled_run_name("Nightly check", midnight),
+            "Nightly check · Dec 9, 12:05 AM"
+        );
     }
 
     #[test]

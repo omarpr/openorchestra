@@ -150,6 +150,7 @@ pub(crate) fn chat_command(
     };
     let (args, kept) = chat_args(cli, project, model, &mcp_servers)?;
     let mut command = os_compat::process::command(&path);
+    cli.apply_login_env(&mut command);
     command.current_dir(cwd).args(args);
     Ok((command, kept))
 }

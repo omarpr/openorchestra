@@ -93,7 +93,9 @@ fn run_turn_with(
     // Keep Claude's settings file alive until the run ends.
     let (mut command, _kept) = make_command(dir.path(), &run)?;
     let output = run.capture(&mut command, Some(req.prompt.as_bytes()), 64 * 1024)?;
-    let answer = output.checked(&format!("{} chat", req.cli.label()), true)?;
+    let answer = output
+        .checked(&format!("{} chat", req.cli.label()), true)
+        .map_err(|err| crate::review_overview::with_claude_upgrade_hint(req.cli, err))?;
     let agent_text = answer.text().trim().to_string();
     let after = read_copy(dir.path()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
