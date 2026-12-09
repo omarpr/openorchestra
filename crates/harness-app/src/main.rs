@@ -25,6 +25,7 @@ mod app_assets;
 mod browser_pane;
 mod chat_pane;
 mod conductor;
+#[cfg(test)]
 mod curated_languages;
 mod data;
 mod devices;
@@ -36,6 +37,7 @@ mod headless_run;
 mod linear_http;
 mod link_routing;
 mod login_env;
+mod lsp_http;
 mod markdown_preview;
 mod markdown_preview_button;
 mod notifier;
@@ -266,36 +268,17 @@ fn main() {
             let app_state = workspace_host::app_state(cx);
             ::workspace::init(app_state, cx);
             project_panel::init(cx);
-            // N2: register the language adapters, which is what makes
-            // rust-analyzer available to a Project's LspStore. Grammars are still
-            // ours (one, not eighteen — §3.2); this brings the LSP side only.
-            // `languages::init` registers language definitions and LSP adapters,
-            // but with its `load-grammars` feature off (§3.2 — one grammar, not
-            // eighteen) it strips `grammar` from every config it registers. A
-            // grammar registered separately in the registry never re-attaches to
-            // those languages, so buffers resolved to a Rust with grammar=None:
-            // detection and rust-analyzer worked, parsing never happened, and
-            // syntax highlighting silently stayed off.
+            // Register all built-in languages, native grammars (`load-grammars`),
+            // manifests (`Cargo.toml`, `pyproject.toml`), context/toolchain
+            // providers, and LSP adapters (`vtsls`, `rust-analyzer`, `eslint`,
+            // `tailwindcss-language-server`, …) in one pass so nothing shadows
+            // Zed's own language registrations.
             languages::init(
                 ::workspace::AppState::global(cx).languages.clone(),
                 ::workspace::AppState::global(cx).fs.clone(),
                 ::workspace::AppState::global(cx).node_runtime.clone(),
                 cx,
             );
-            // Then add OUR languages: full unstripped configs with grammars
-            // attached and queries compiled. Added after init so they take
-            // precedence for their extensions, while keeping init's adapter and
-            // settings registrations (those key on the language name).
-            //
-            // The curated set and why it is shaped this way: curated_languages.rs.
-            for (name, grammar) in curated_languages::curated() {
-                let lang = curated_languages::build(name, grammar).unwrap_or_else(|e| {
-                    panic!("{name} queries compile against the shipped grammar: {e}")
-                });
-                ::workspace::AppState::global(cx)
-                    .languages
-                    .add(std::sync::Arc::new(lang));
-            }
             // The initial install() ran before AppState existed, so its set_theme
             // guard skipped — push the theme into the registry now that both
             // exist, or every HighlightMap stays empty and highlighting is
@@ -1042,5 +1025,91 @@ mod tests {
             Some("http://localhost:5173")
         );
         assert_eq!(*opened.borrow(), ["https://github.com"]);
+    }
+
+    #[test]
+    fn languages_init_registers_native_grammars_lsp_adapters_and_manifests() {
+        struct AsyncBgDispatcher;
+        impl PlatformDispatcher for AsyncBgDispatcher {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
+                std::thread::spawn(move || runnable.run());
+            }
+            fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
+                drop(runnable);
+            }
+            fn dispatch_after(&self, _duration: Duration, runnable: RunnableVariant) {
+                drop(runnable);
+            }
+            fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
+                std::thread::spawn(f);
+            }
+        }
+
+        let mut stub = StubPlatform::new();
+        stub.dispatcher = Arc::new(AsyncBgDispatcher);
+        let platform = Rc::new(stub);
+        let handle = gpui::Application::with_platform(platform).run_embedded(|cx| {
+            release_channel::init(semver::Version::new(0, 1, 0), cx);
+            settings::init(cx);
+            let app_state = workspace_host::app_state(cx);
+            ::workspace::init(app_state.clone(), cx);
+            languages::init(
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                app_state.node_runtime.clone(),
+                cx,
+            );
+        });
+        let languages = handle.update(|cx| ::workspace::AppState::global(cx).languages.clone());
+
+        for (path, expected_name, expected_lsp) in [
+            ("src/index.ts", "TypeScript", "vtsls"),
+            ("src/App.tsx", "TSX", "vtsls"),
+            ("src/main.rs", "Rust", "rust-analyzer"),
+        ] {
+            let loaded = futures::executor::block_on(
+                languages.load_language_for_file_path(Path::new(path)),
+            )
+            .unwrap_or_else(|e| panic!("failed to load language for {path}: {e}"));
+            let lang_name = loaded.name();
+            assert_eq!(lang_name.as_ref(), expected_name, "path={path}");
+            assert!(
+                loaded.grammar().is_some(),
+                "{expected_name} must have its native tree-sitter grammar attached"
+            );
+
+            let adapters: Vec<String> = languages
+                .lsp_adapters(&lang_name)
+                .into_iter()
+                .map(|a| a.name().0.to_string())
+                .collect();
+            assert!(
+                adapters.iter().any(|name| name == expected_lsp),
+                "expected {expected_lsp} for {expected_name}, got {adapters:?}"
+            );
+        }
+
+        let loaded_rust = futures::executor::block_on(
+            languages.load_language_for_file_path(Path::new("src/main.rs")),
+        )
+        .expect("Rust language loads");
+        assert_eq!(
+            loaded_rust.manifest().map(|m| m.as_ref().to_string()),
+            Some("Cargo.toml".to_string()),
+            "Rust manifest_name must be preserved for subproject root discovery"
+        );
+
+        let loaded_py = futures::executor::block_on(
+            languages.load_language_for_file_path(Path::new("app/main.py")),
+        )
+        .expect("Python language loads");
+        assert_eq!(
+            loaded_py.manifest().map(|m| m.as_ref().to_string()),
+            Some("pyproject.toml".to_string()),
+            "Python manifest_name must be preserved for subproject root discovery"
+        );
     }
 }

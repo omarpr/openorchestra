@@ -196,12 +196,12 @@ ui = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f
 # it — zed always installs this item in its own pane init, and we did not.
 breadcrumbs = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
 
-# N2 (§12): rust-analyzer needs the language *adapters*, which live here.
-# Deliberately WITHOUT default features so `load-grammars` stays off — §3.2's
-# one-grammar discipline holds, and we keep bringing tree-sitter-rust
-# ourselves rather than compiling eighteen grammars for an editor that shows
-# Rust.
-languages = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false }
+# N2 (§12): language adapters + all built-in native grammars. Enabling
+# `load-grammars` lets `languages::init` register the grammars directly against
+# Zed's full configs, keeping `manifest_name` (`Cargo.toml`, `pyproject.toml`),
+# `context_provider`, and `toolchain_provider` intact instead of shadowing them
+# with a second `languages.add` pass.
+languages = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, features = ["load-grammars"] }
 
 anyhow = "1"
 semver = "1"

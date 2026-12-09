@@ -65,11 +65,13 @@ pub fn app_state(cx: &mut App) -> Arc<AppState> {
     registry.set_language_server_download_dir(harness_state_dir().join("language-servers"));
     let languages = Arc::new(registry);
     let clock = Arc::new(clock::RealSystemClock);
-    // The harness is offline by design: it drives local agents and shells out
-    // to `gh` for forge data. A blocked HTTP client keeps zed's collab/telemetry
-    // paths inert rather than reaching out from under us.
+    // Keep Zed's collab/telemetry paths inert (`http://localhost`, `zed.dev`
+    // are blocked) while allowing official language-server and managed-Node
+    // downloads (`nodejs.org`, GitHub releases) so LSPs like `vtsls`, `eslint`,
+    // and `rust-analyzer` work out of the box without manual installs.
+    let lsp_http = crate::lsp_http::lsp_http_client();
     let http = Arc::new(http_client::HttpClientWithUrl::new(
-        Arc::new(http_client::BlockedHttpClient),
+        lsp_http.clone(),
         "http://localhost",
         None,
     ));
@@ -92,23 +94,17 @@ pub fn app_state(cx: &mut App) -> Arc<AppState> {
         workspace_store,
         fs: fs.clone(),
         build_window_options: |_, _| Default::default(),
-        // A REAL node runtime, pointed at the system node (already a hard
-        // requirement for pi and the hook shims, R4). This is what brings the
-        // node-based language servers to life — vtsls/typescript, pyright,
-        // eslint, yaml — for anyone who has them installed. Downloads stay
-        // off: the harness is offline by design (the Blocked http client
-        // above), so adapters use PATH lookups and user installs only.
+        // Prefer the user's system Node.js (when >= Zed's minimum v22), and
+        // fall back to Zed's managed Node runtime when system Node is absent
+        // or too old so `vtsls` (TypeScript/JS) and other Node-based LSPs
+        // work without requiring users to upgrade or configure Node manually.
         node_runtime: {
             let (_tx, options_rx) = watch::channel(Some(node_runtime::NodeBinaryOptions {
                 allow_path_lookup: true,
-                allow_binary_download: false,
+                allow_binary_download: true,
                 use_paths: None,
             }));
-            node_runtime::NodeRuntime::new(
-                Arc::new(http_client::BlockedHttpClient),
-                None,
-                options_rx,
-            )
+            node_runtime::NodeRuntime::new(lsp_http, None, options_rx)
         },
         session,
     });
