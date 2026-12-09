@@ -17,6 +17,11 @@ Unreleased is empty.
 - A built-in **Autonomous Request to PR** workflow: Claude Code runs triage, spec, plan, implement and verify with no approval stops, and Codex answers the questions a stage asks so that stage carries on with the answer. Code changes come back as a draft PR. Both agent CLIs need to be installed and signed in.
 - Factories > Schedules runs a workflow daily, on weekdays or weekly at a time you pick, each run in a fresh task and worktree. Run now tries a schedule and History opens its runs. Schedules use the computer's local time and fire while an openOrchestra window is open and the computer is awake; missed times and times when the previous run is still active are skipped.
 
+### Fixed
+
+- A held run on an archived task can be dismissed: its row and record offer **Dismiss**, which clears the hold without touching git or the PR. Before, it stayed held with no action.
+- A held or retried item of an idea that finished building is still loaded after a restart, so Mark ready, Dismiss and Retry work on it and a retried item carries on.
+
 ## 1.11.1 - 2026-12-07
 
 ### Added
