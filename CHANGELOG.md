@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.12.2 - 2026-12-09
+
 ### Fixed
 
 - Built-in editor language servers (TypeScript/JavaScript via `vtsls`, ESLint, Rust, Python, Go, C/C++) now start and resolve go-to-definition (⌘-click) out of the box without manual setup: openOrchestra allows HTTPS downloads from official Node.js and GitHub release hosts (keeping Zed telemetry and collab blocked), falls back to Zed's managed Node.js runtime when system Node is missing or older than Node 22, preserves native language manifests (`Cargo.toml`, `pyproject.toml`) and context/toolchain providers instead of shadowing them, and includes `rust-analyzer` in the app's pinned Rust toolchain.
