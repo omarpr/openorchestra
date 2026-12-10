@@ -12,9 +12,9 @@
  * This is deliberately a *minimal* mirror: it declares exactly the members the
  * two extensions touch, not pi's full API. Verified against the public
  * extension API of `@mariozechner/pi-coding-agent@0.73.1` (see the header of
- * harness-status.ts and docs/archive/m2-pi-pin.md). **Re-verify on the upcoming
- * `@mariozechner/…` → `@earendil-works/pi-coding-agent` scope rename** — that
- * is the surface most likely to shift.
+ * harness-status.ts and docs/archive/m2-pi-pin.md). `@earendil-works/pi-coding-agent`
+ * has published, and this file is still the 0.73.1 surface. Re-verify it when
+ * the pin moves.
  *
  * There is no compile step in pi-ext; these types are editor/typecheck-time
  * only. pi loads the extensions through jiti, which strips `import type` at

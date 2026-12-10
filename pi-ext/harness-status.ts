@@ -6,8 +6,8 @@
  * Verified against @mariozechner/pi-coding-agent v0.73.1 (the `pi` CLI;
  * note: the npm package `@mariozechner/pi` is the unrelated "pods" tool).
  * The pin moved 0.70.6 -> 0.73.1 in M2; see docs/archive/m2-pi-pin.md for the API
- * diff that made the move safe and for the upcoming @earendil-works scope
- * rename to watch for.
+ * diff that made the move safe. `@earendil-works/pi-coding-agent` has since
+ * published. This file is still verified against the 0.73.1 pin.
  *
  * State mapping (architecture sketch -> real pi extension events):
  *   "agent_start"            -> running   (real event, 1:1)
@@ -27,9 +27,10 @@
  *
  * Writes are atomic: temp file in the same directory + rename.
  *
- * Install: copy/symlink into `.pi/extensions/` (project) or
- * `~/.pi/agent/extensions/` (global), or run `pi -e pi-ext/harness-status.ts`,
- * or list it under "extensions" in settings.json.
+ * Install: the app embeds this file, writes it to `~/.openorchestra/pi-ext/`,
+ * and launches `pi -e <path>` together with harness-tools.ts. pi can also load
+ * a copy from `.pi/extensions/` or `~/.pi/agent/extensions/`. The app does not
+ * put one there.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "./pi-extension-api";

@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- The architecture notes now match how pi is launched and how each agent's status is reported. Pi's extensions are passed with `pi -e` from the app's state directory.
+
 ### Security
 
 - The phone remote's TLS library is updated from rustls 0.23.46 to 0.23.48 (GHSA-2mjx-qc3c-rqvc: a TLS 1.3 server could accept the next handshake message inside an early-data record). The remote leaves early data off and still uses the ring provider. Classical key exchange now prefers P-384. serde 1.0.229, withdrawn from crates.io, is replaced by 1.0.230.
