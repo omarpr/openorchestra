@@ -24,16 +24,23 @@ pub(crate) fn tls_config(cert: &ServerCert) -> io::Result<rustls::ServerConfig> 
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).map_err(io::Error::other)?;
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(io::Error::other)?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(io::Error::other)?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(io::Error::other)?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(cfg)
+}
+
+/// Ring, not whatever provider rustls would pick as the process default.
+/// 0.23.48 deprecates ring because it has no post-quantum key exchange.
+/// The server still pins it: the app also links aws-lc, and this config
+/// must not follow that default.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Every 60s (or on `test_set_hosts`), reissue the cert if the SAN set

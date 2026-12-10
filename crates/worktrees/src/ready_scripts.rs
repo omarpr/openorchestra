@@ -250,17 +250,36 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
         ensure_hook_script(HookScriptPhase::Start, &data, "web").unwrap();
+        // Name the variant only. Debug of this Result includes the script
+        // text shown for approval, and a failed script's stderr.
         let (key, print) = match HooksConfig::load_trusted(&repo, &data, "web") {
             Err(HooksError::Untrusted { key, print, .. }) => (key, print),
-            other => panic!("expected an approval prompt, got {other:?}"),
+            Ok(_) => panic!("expected an approval prompt, got a trusted config"),
+            Err(HooksError::Io(_)) => panic!("expected an approval prompt, got an io error"),
+            Err(HooksError::Parse(_)) => panic!("expected an approval prompt, got a parse error"),
+            Err(HooksError::ScriptFailed { .. }) => {
+                panic!("expected an approval prompt, got a script failure")
+            }
         };
         crate::HookTrust::approve(&data, &key, &print).unwrap();
         assert!(HooksConfig::load_trusted(&repo, &data, "web").is_ok());
 
         write_ready_pair(&data, "web", fly()).unwrap();
         match HooksConfig::load_trusted(&repo, &data, "web") {
-            Err(HooksError::Untrusted { print: new, .. }) => assert_ne!(new, print),
-            other => panic!("expected the new scripts to need approval, got {other:?}"),
+            // Not assert_ne: its failure output would print both scripts.
+            Err(HooksError::Untrusted { print: new, .. }) => {
+                assert!(new != print, "the new scripts should need a new approval");
+            }
+            Ok(_) => panic!("expected the new scripts to need approval, got a trusted config"),
+            Err(HooksError::Io(_)) => {
+                panic!("expected the new scripts to need approval, got an io error")
+            }
+            Err(HooksError::Parse(_)) => {
+                panic!("expected the new scripts to need approval, got a parse error")
+            }
+            Err(HooksError::ScriptFailed { .. }) => {
+                panic!("expected the new scripts to need approval, got a script failure")
+            }
         }
     }
 }
