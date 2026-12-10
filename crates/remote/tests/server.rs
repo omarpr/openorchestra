@@ -133,7 +133,11 @@ fn ca_root(dir: &Path) -> CertificateDer<'static> {
 fn tls_config(dir: &Path) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_root(dir)).unwrap();
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // Same ring pin as the server. rustls 0.23.48 deprecates it; this test
+    // crate cannot call the pub(crate) helper.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
