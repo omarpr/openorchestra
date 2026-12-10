@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Security
+
+- A hook-approval test that fails no longer prints the unapproved scripts, their review, or a script's error output.
+
 ## 1.12.2 - 2026-12-09
 
 ### Fixed
