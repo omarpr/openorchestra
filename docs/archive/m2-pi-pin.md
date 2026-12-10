@@ -131,6 +131,13 @@ principal R3 residual, replacing the pin gap M2 closed.
 > and carries high-severity advisories, so those types were vendored to
 > `pi-ext/pi-extension-api.d.ts` and the dependency dropped. The scope rename now
 > touches only the two runtime-install scripts.
+>
+> **Update (2026-12-10).** `@earendil-works/pi-coding-agent` has published
+> (1.9.0 on npm that day). The supported pin is still
+> `@mariozechner/pi-coding-agent@0.73.1`. The install lines that name it are
+> `script/setup-macos.sh` and `crates/harness-app/src/platform.rs`.
+> `script/doctor.sh` checks the version. Moving the pin is still a protocol
+> upgrade.
 
 ---
 

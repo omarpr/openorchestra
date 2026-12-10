@@ -27,6 +27,9 @@ compile step) from:
 For the harness: symlink/copy `pi-ext/harness-status.ts` into each worktree's
 `.pi/extensions/` (or reference it from settings) when spawning the pty.
 
+Superseded. The app passes `pi -e` from `~/.openorchestra/pi-ext/` and does not
+copy the extension into the worktree (`crates/agent-runtime/src/pi.rs`).
+
 **Full extension event union (v0.70.6):** `resources_discover`, `session_start`,
 `session_before_switch`, `session_before_fork`, `session_before_compact`,
 `session_compact`, `session_shutdown`, `session_before_tree`, `session_tree`,

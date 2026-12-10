@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- The architecture notes now match how pi is launched and how each agent's status is reported. Pi's extensions are passed with `pi -e` from the app's state directory.
+
 ## 1.12.2 - 2026-12-09
 
 ### Fixed
