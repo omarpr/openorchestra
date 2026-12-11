@@ -1,6 +1,8 @@
 # Dependency updates for December 11, 2026, and the lost Linear sign-in
 
-Status: draft, 2026-12-11. Factory run run-1797030727, spec stage.
+Status: revision 2, 2026-12-11. Factory run run-1797030727, spec stage.
+Revised with the owner's answers: Linear was signed out with no
+indication; one PR; Zed tag v1.32.0.
 Linear ticket OO-11.
 
 ## Problem
@@ -15,7 +17,11 @@ The owner asked for three things:
    2026-12-03 in a338910). Zed released v1.32.0 on 2026-12-09
    (`53049128656d3c46bf910399794d78b2ae83c10e`).
 3. **A fix for "Linear integration isn't working"**, plus regression
-   testing of the whole change.
+   testing of the whole change. The owner confirmed the symptom: "Linear
+   was signed out and I had no indication. Fix it." So the fix has two
+   parts: the app must **say so** whenever the Linear sign-in is gone,
+   however it went, and it must stop **dropping** a sign-in on failures
+   that don't mean Linear ended it.
 
 ### What the audit shows today
 
@@ -34,7 +40,8 @@ bump makes unnecessary, and to pick up semver-compatible patch releases.
 
 ### What happened to Linear
 
-The owner gave no symptom. This is what the evidence shows:
+The owner's words: "Linear was signed out and I had no indication." The
+evidence agrees:
 
 - On Dec 6 the integration worked. OO-9 and OO-10 were picked in New Task
   and attached to their tasks, and the factory posted comments on OO-10
@@ -48,10 +55,33 @@ The owner gave no symptom. This is what the evidence shows:
   `mdat`). The owner signed in again right after giving up on the picker.
 
 When the app has no saved sign-in, `linear.signed_in` is `false`. New Task
-then does not search Linear at all, so OO-11 could not be picked. The
-user-visible failure was "my Linear sign-in vanished, and the picker
-didn't find my ticket". Sign-in itself still works, because the owner
-signed in again.
+then does not search Linear at all, so OO-11 could not be picked. Sign-in
+itself still works, because the owner signed in again.
+
+**Why there was no indication.** Every path is silent today:
+
+- At launch, `linear_check_signed_in` (`workspace/construct.rs:419`, the
+  only caller) reads the Keychain and sets `signed_in = Some(false)` when
+  there is no entry. Nothing says a sign-in that existed before is gone.
+  It runs only at launch, so an entry deleted mid-session (by the other
+  app instance, say) is noticed only by the next failing call.
+- New Task's Ticket section (`render_new_task_ticket`) returns `None`
+  when `ticket_sources()` (`workspace/github_issues.rs:311`) is false,
+  that is when Linear is signed out and `gh` isn't ready. The section and
+  any note in it disappear. When `gh` is ready, the picker silently lists
+  only GitHub issues.
+- When a picker call signs the app out (`linear_failed`), the note goes
+  into `linear.note`, which shows only inside that same picker, and only
+  if the Ticket section is still drawn.
+- Only `linear_flush` raises a toast ("Signed out of Linear; … didn't get
+  its comment.").
+- Settings → Factory says "Not signed in", the same words as for someone
+  who never signed in.
+
+We can't tell from today's evidence **why** the entry vanished. It may
+have been this app's own `linear_signed_out` after a failed refresh, the
+other instance (Dev and release share the entry), or an older build.
+So the indication must not depend on the cause.
 
 Only two code paths delete the saved sign-in. One is **Sign out**, a
 deliberate click. The other is `linear_signed_out`, which any call that
@@ -81,7 +111,7 @@ comes back `LinearError::SignedOut` triggers. That error is too broad:
   when the entry is only unreadable.
 - Nothing records why the sign-in ended. The app logs only to stderr, so
   the cause of today's loss cannot be recovered. The fix must make the
-  next one visible.
+  next one visible, and say why when the app knows.
 
 Ruled out: Linear's discovery endpoints, the five tools' arguments and the
 `list_issues` response shape (triage). Zed's `context_server` crate did not
@@ -97,7 +127,52 @@ Nothing changes for the user except what Zed v1.32.0 changes in the
 editor, terminal and language-server views that harness-app embeds. Every
 screen must look and work as it did on 1.13.0 (see Validation).
 
-### Linear
+### Linear: say when the sign-in is gone (the owner's complaint)
+
+The app remembers that the user signed in to Linear, in a small record
+(see Approach §1). With that record it can tell "never signed in" from
+"was signed in, and the sign-in is gone".
+
+- **The moment the app signs the user out**, it raises a failure toast:
+  "Signed out of Linear (reason). Sign in again in Settings → Factory."
+  This happens in `linear_signed_out` itself, so no caller can be silent.
+  The flush path keeps its extra line naming the ticket that didn't get
+  its comment.
+- **At launch, and each time New Task opens**, the app re-reads the
+  Keychain (off the UI thread). If the record says the user was signed in
+  and there is no entry, the sign-in is gone. The app then shows the same
+  toast once, with the reason it saved or, if none, "Your Linear sign-in
+  is gone. Sign in again in Settings → Factory." It also writes that into
+  the record, so the toast is not repeated on every launch while the
+  warning line below stays.
+- **New Task** shows a warning line in the Ticket section while the
+  sign-in is gone: "Signed out of Linear (reason)." with a **Sign in with
+  Linear** button that starts the same browser flow as Settings. The
+  Ticket section is drawn for this even when `gh` isn't ready, so it never
+  disappears and takes the warning with it. GitHub issues still list
+  under it when `gh` is ready.
+- **Settings → Factory** says "Signed out of Linear (reason)" with the
+  time, under the Linear row, instead of "Not signed in", while the
+  sign-in is gone.
+- **Signing in again** clears the warning everywhere.
+- **Sign out** (the button) clears the record, so a deliberate sign-out
+  shows no warning anywhere, in either instance.
+- **Someone who never signed in** sees no change: no record, no warning.
+- **An existing sign-in** (entry, no record yet, as after this update) is
+  recorded quietly at launch, with no toast.
+
+The four states at launch or New Task:
+
+| Record says signed in | Keychain entry | What the app does |
+|---|---|---|
+| yes | present | signed in, no warning |
+| yes | missing | sign-in is gone: toast once, warning in New Task and Settings |
+| no | present | signed in; write the record quietly |
+| no | missing | signed out, no warning (never signed in, or signed out on purpose) |
+
+An entry that exists but can't be read or parsed is neither: see below.
+
+### Linear: keep the sign-in through failures that don't end it
 
 - **A sign-in survives a failed call.** If Linear can't be reached, times
   out or answers with a server error, the user stays signed in. The
@@ -110,20 +185,23 @@ screen must look and work as it did on 1.13.0 (see Validation).
   when Linear still answers 401 to a freshly refreshed token, or the
   session has no refresh token and the access token is refused. Then the
   saved sign-in is removed, unless another instance already replaced it
-  (next point).
+  (next point), and the user sees the warning above.
 - **Another instance's newer sign-in wins.** Before the app refreshes, and
   again before it deletes anything, it re-reads the Keychain. If the saved
   session differs from the one in memory (another instance refreshed or
   signed in), the app adopts it and retries once instead of deleting it.
+  If the re-read finds **no entry**, another instance signed out or the
+  entry was removed elsewhere. The app does not refresh or save anything,
+  ends its epoch and treats it as the table above says: a warning if the
+  record still says signed in, none if the record was cleared by a
+  deliberate Sign out.
 - **One refresh at a time.** All Linear connections in one app share one
   token provider. Concurrent callers wait for a refresh already under way
   instead of starting their own with the same refresh token.
-- **The reason is shown.** When the app does sign the user out, Settings →
-  Factory says why, under the Sign in button, until they sign in again.
-  For example: "Linear ended the sign-in (invalid_grant). Sign in again."
-  New Task, with Linear signed out and a saved reason, shows the same
-  line where the Linear results would be. It does not silently show only
-  GitHub. The reason is also logged with `log::warn!`.
+- **The reason is specific.** For example "Linear ended the sign-in
+  (invalid_grant)" or "the Keychain entry was removed outside this app".
+  The reason is also logged with `log::warn!`. Tokens are never logged or
+  shown.
 - **An unreadable Keychain entry is not "signed out".** If the entry
   exists but can't be read or parsed, Settings says "Couldn't read the
   Linear sign-in from the Keychain (…)". Signing in again replaces it. The
@@ -141,8 +219,15 @@ Edge cases:
   token and Linear refuses it. B adopts A's saved session and retries. B
   deletes nothing, and the user stays signed in in both.
 - The user clicks Sign out while a refresh is under way. The refresh's
-  result is not saved, the entry stays deleted, and no "Linear ended the
-  sign-in" reason is shown (a deliberate sign-out has no reason).
+  result is not saved, the entry stays deleted, and no warning is shown (a
+  deliberate sign-out clears the record).
+- The user clicks Sign out in the Dev app while the release app is
+  running. The release app's next call or New Task finds no entry and no
+  record, so it shows signed out with no warning, and deletes nothing.
+- An older build (1.13.0 or the other instance before it updates) deletes
+  the entry after a failed refresh. This app's record still says signed
+  in, so at the next launch or New Task it shows the warning with "the
+  Keychain entry was removed outside this app".
 - The user signs in while an old connection's call fails with a sign-out.
   The old connection's epoch has ended, so its failure neither deletes the
   new sign-in nor sets a reason.
@@ -154,8 +239,10 @@ Edge cases:
 Files: `crates/harness-app/src/workspace/linear.rs`, a new
 `crates/harness-app/src/workspace/linear_auth.rs` if `linear.rs` gets too
 long, `crates/harness-app/src/workspace/ui/settings.rs`,
-`crates/harness-app/src/workspace/ui/new_task.rs`, and possibly
-`crates/linear/src/lib.rs` for pure helpers (error classification).
+`crates/harness-app/src/workspace/ui/new_task.rs`,
+`crates/harness-app/src/workspace/actions/tasks.rs` (New Task opening),
+and possibly `crates/linear/src/lib.rs` for pure helpers (error
+classification, the record's state table).
 
 - **The app's own token provider.** Implement
   `context_server::oauth::OAuthTokenProvider` in the app (`LinearTokens`)
@@ -173,6 +260,33 @@ long, `crates/harness-app/src/workspace/ui/settings.rs`,
      `context_server::oauth::OAuthTokenError` (downcast the `anyhow::Error`)
      whose `error` is `invalid_grant`, `invalid_client` or
      `unauthorized_client`. `Transient(message)` is everything else.
+- **The sign-in record.** A new file `~/.openorchestra/linear-sign-in.json`
+  (resolved like `prefs.json` in `workspace/prefs.rs`), not a field in
+  `prefs.json`: Dev and release share `~/.openorchestra`, and an older
+  build rewrites `prefs.json` without fields it doesn't know. Shape:
+  `{"signed_in": bool, "ended": {"reason": String, "at": RFC 3339,
+  "announced": bool} | null}`. No tokens, no account details. Written
+  atomically (temp file and rename). A missing or unparsable file means
+  "no record". Sign in writes `signed_in: true, ended: null`. Sign out
+  writes `signed_in: false, ended: null`. `linear_signed_out` and the
+  "entry missing" check write `ended`, keeping `signed_in: true`. The
+  pure decision (record, Keychain result) → state goes in a function
+  with unit tests for every row of the table in Behavior.
+- **`linear_signed_out` raises the indication.** It takes the reason,
+  writes `ended` to the record, sets `LinearState::signed_out_reason`,
+  logs it and raises the failure toast with `set_error_note`. Every path
+  that signs the user out goes through it.
+- **Check on launch and on New Task.** `linear_check_signed_in` (launch,
+  `construct.rs`) also runs when New Task opens
+  (`workspace/actions/tasks.rs`, next to its `linear_search`). It reads
+  the record and the Keychain, applies the table, raises the toast once
+  per ending (`announced`) and sets `signed_out_reason`.
+- **Don't hide the Ticket section.** In `render_new_task_ticket`
+  (`workspace/ui/new_task.rs`), draw the section when `ticket_sources()`
+  is true **or** `signed_out_reason` is set. When the reason is set,
+  the first line is the warning with a **Sign in with Linear** button
+  calling `linear_sign_in`. Keep `ticket_sources()` itself unchanged,
+  since other code reads it to decide whether to search.
 - **One provider per sign-in.** `LinearState` keeps the provider (with its
   epoch) and hands it to every `connect`. A new sign-in or a sign-out
   replaces it. `connect` loads the session only when no provider exists
@@ -193,11 +307,12 @@ long, `crates/harness-app/src/workspace/ui/settings.rs`,
   re-reads the Keychain and deletes only if the saved session still has
   that refresh token, and only if the epoch is still current. Otherwise it
   adopts the saved session (signed in) and leaves it.
-- **Say why.** `LinearState` gains `signed_out_reason: Option<String>`,
-  set by `linear_signed_out` and cleared by a successful sign-in or by
-  Sign out. Settings → Factory shows it under the Linear row. New Task
-  shows it in the ticket area when Linear is signed out and a reason is
-  set. Follow the app text style: no em-dashes and no Oxford commas.
+- **Say why.** `LinearState` gains `signed_out_reason: Option<String>`
+  (with the time), set by `linear_signed_out` and by the launch or New
+  Task check, and cleared by a successful sign-in or by Sign out.
+  Settings → Factory shows it under the Linear row in place of "Not
+  signed in". Follow the app text style: no em-dashes and no Oxford
+  commas.
 - **Keychain read errors.** `load_session` returns
   `Result<Option<OAuthSession>, String>`. `Err` means the read or parse
   failed. `linear_check_signed_in` shows that as a note and leaves
@@ -205,6 +320,12 @@ long, `crates/harness-app/src/workspace/ui/settings.rs`,
 
 Tests (in `workspace/linear.rs`, next to the existing fakes):
 
+- the record and Keychain state table, one case per row, plus an
+  unreadable entry and a missing or corrupt record file;
+- the record file round-trips, and is written atomically into a temp
+  `HOME`-like dir;
+- `linear_signed_out`'s reason text and that a deliberate Sign out clears
+  the record (pure parts; no Keychain);
 - the failure classifier, one case per row of the classification above;
 - `LinearTokens` with a fake HTTP client: a network error is `Transient`,
   `{"error":"invalid_grant"}` is `Rejected`, and two concurrent
@@ -260,22 +381,47 @@ and `workspace_host.rs`.
 ### 4. Changelog and docs
 
 One `CHANGELOG.md` line under Unreleased per user-visible commit: the
-Linear sign-in fix, and "Built on Zed v1.32.0" with the dependency
-updates. Update `docs/architecture.md` where it names the Zed pin.
+Linear sign-in fix (it now says when you're signed out and keeps the
+sign-in through failed calls), and "Built on Zed v1.32.0" with the
+dependency updates. Update `docs/architecture.md` where it names the Zed
+pin.
+
+### 5. One pull request, separate commits
+
+Everything ships in one PR (the owner's choice). Keep it bisectable with
+separate commits, each building and testing on its own, in this order:
+
+1. The Linear fix, on the current Zed pin (plus its changelog line).
+2. The Zed v1.32.0 bump with its API fixes, `audit.toml` and the
+   architecture doc (plus its changelog line).
+3. The other lockfiles (root, scripts, `pi-ext`, `web/remote`).
+
+Run the full regression list in Validation after the last commit.
 
 ## Decisions
 
-Assumptions are marked; the owner did not decide them.
+Owner's decisions:
 
-- **A1 (assumption): the Linear bug is the lost sign-in.** The Keychain
-  timeline shows the sign-in was gone at 18:12 and re-created at 18:14.
-  The fix makes the app keep a sign-in through transient and concurrent
-  failures, and say why when it does drop one. If the owner saw something
-  else (an error note, a sign-in that fails), that is an open question,
-  and the fix may need more.
-- **A2 (assumption): target Zed tag v1.32.0** (`53049128`), pinned by
-  rev like the last bump, not the moving `v1.32.x` branch head. A tag is
-  a released, reproducible point, and the last bump pinned a tag too.
+- **D1: the Linear bug is the lost sign-in with no indication.** The owner
+  said "Linear was signed out and I had no indication. Fix it." The fix
+  shows a warning however the sign-in went (primary), and stops the app
+  from dropping it on failures that don't end it (secondary, since
+  today's cause can't be proven).
+- **D2: one pull request with everything**, kept bisectable with separate
+  commits (Approach §5). So `next` is implement.
+- **D3: target Zed tag v1.32.0** (`53049128656d3c46bf910399794d78b2ae83c10e`),
+  pinned by rev like the last bump.
+
+Assumptions:
+
+- **A1 (assumption): a sign-in record outside `prefs.json` and the
+  Keychain.** It's the only way to tell "was signed in" from "never
+  signed in" after a restart or when another instance or an older build
+  deleted the entry. A separate file keeps older builds from dropping it.
+- **A2 (assumption): where the warning shows.** A one-time toast per
+  ending, a persistent line with a Sign in button in New Task's Ticket
+  section, and the reason in Settings → Factory. No system notification
+  and no sidebar badge.
 - **A3 (assumption): semver-compatible updates only**, except where a
   major bump is the only fix for an advisory. The request is
   security-focused, and no advisory needs a major bump today.
@@ -289,12 +435,7 @@ Assumptions are marked; the owner did not decide them.
 - **A6 (assumption): own token provider, not a Zed patch.** The
   classification lives in the app, because `McpOAuthTokenProvider`
   swallows the refresh error and Zed is consumed by rev.
-- **A7 (recommended, open): two pull requests.** PR 1 is the Linear
-  sign-in fix on the current Zed pin, small and shippable on its own.
-  PR 2 is the Zed v1.32.0 bump and the lockfile updates. A regression in
-  PR 2 then can't hide or be confused with the Linear fix, and the owner
-  gets Linear working without waiting for the bump. Hence `next: plan`.
-- **A8 (assumption): the security audit stays strict.** No new ignore
+- **A7 (assumption): the security audit stays strict.** No new ignore
   entry for a reachable advisory. If one appears after the bump with no
   fix, stop and ask.
 
@@ -320,6 +461,8 @@ Machine-checkable (the implementer runs these):
       build pass.
 - [ ] The new Linear unit tests listed in Approach §1 exist and pass, and
       the existing Linear tests still pass.
+- [ ] Each of the three commits in Approach §5 builds and passes
+      `cargo test` in `crates/harness-app` on its own.
 - [ ] No source file in `crates/harness-app` is reformatted beyond the
       lines the change needs (no `cargo fmt`).
 - [ ] CI is green, including the Windows jobs, which can't be checked
@@ -335,14 +478,29 @@ Regression (visual, in an isolated scratch app: own `.app` copy, own
       renders.
 - [ ] A language server starts for a Rust or TypeScript file (Dec 9's
       `lsp_http` path).
-- [ ] Settings → Factory shows Linear signed out (a scratch `HOME` has no
-      Keychain sign-in) with no error, and New Task opens without one.
+- [ ] Without a `linear-sign-in.json` record in the scratch `HOME`:
+      Settings → Factory shows "Not signed in" with no warning, New Task
+      has no Linear warning, and no toast appears. (Note what the scratch
+      `HOME`'s Keychain lookup returns, "no entry" or "unreadable", and
+      say so in the PR; don't assume it.)
+- [ ] With a planted record `{"signed_in": true, "ended": null}` and no
+      Keychain sign-in: a toast says the Linear sign-in is gone, New Task
+      shows the warning line with a Sign in with Linear button (also with
+      `gh` not ready, so the Ticket section still shows), and Settings →
+      Factory shows the reason. After a relaunch the warning lines stay
+      and the toast doesn't repeat.
+- [ ] With that record, clicking Sign out in Settings clears the warning
+      everywhere and the record says `signed_in: false`.
 
 Owner-run (needs the real Keychain and a browser; listed in the PR):
 
+- [ ] After updating, the existing sign-in still works with no toast, and
+      `~/.openorchestra/linear-sign-in.json` now says `signed_in: true`.
+- [ ] Deleting the Keychain entry by hand (Keychain Access) while the app
+      runs, then opening New Task, shows the warning and the toast.
 - [ ] Signed in, New Task lists the `factory` tickets and picks one.
 - [ ] With the network off, a pick fails with a "couldn't reach Linear"
-      note, and after reconnecting the next search works without signing
-      in again.
+      note, Settings still says signed in, and after reconnecting the next
+      search works without signing in again.
 - [ ] After a day or more, the app is still signed in, so a refresh
       worked.
