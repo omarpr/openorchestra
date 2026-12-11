@@ -251,6 +251,10 @@ image = { version = "0.25", default-features = false, features = ["webp", "bmp",
 # none of its image/svg renderers are needed.
 qrcode = { version = "0.14.1", default-features = false }
 tempfile = "3"
+# To implement context_server's `OAuthTokenProvider` (an async trait) for the
+# app's own Linear token provider. 0.1.89 is already resolved in this
+# lockfile via the zed cone, so this adds no new copy.
+async-trait = "0.1"
 
 # Zed's workspace [patch.crates-io] entries do NOT propagate to out-of-tree
 # consumers, so we replicate the ones inside our dependency cone (from zed's

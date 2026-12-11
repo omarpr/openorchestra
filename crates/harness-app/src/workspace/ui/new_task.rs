@@ -698,7 +698,10 @@ impl HarnessWorkspace {
     /// sources found, Linear's first (with nothing typed, the open ones with
     /// the factory label). ↑/↓ move through them and Enter picks one.
     fn render_new_task_ticket(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.ticket_sources() {
+        // A Linear sign-in that is gone is said here even with no source
+        // left, so the section never disappears and takes the warning along.
+        let warning = self.linear.warning();
+        if !self.ticket_sources() && warning.is_none() {
             return None;
         }
         let dialog = self.new_task.as_ref()?;
@@ -718,6 +721,34 @@ impl HarnessWorkspace {
             ))
             .when(loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("Loading…")));
         let mut col = div().flex().flex_col().gap_1().child(label);
+        if let Some(warning) = warning {
+            let action = if self.linear.signing_in { "Signing in…" } else { "Sign in with Linear" };
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().text_xs().text_color(hx.amber).child(warning))
+                    .child(
+                        modal_button("new-task-linear-sign-in", "Sign in with Linear", hx)
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(hx.tx1)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                            .child(action)
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                cx.stop_propagation();
+                                ws.linear_sign_in(cx);
+                            })),
+                    ),
+            );
+            if !self.ticket_sources() {
+                return Some(col.into_any_element());
+            }
+        }
         // `owner/` only tells issues apart when they come from several repos.
         let full_repo = self.github_repo_dirs().len() > 1;
         if let Some(picked) = &dialog.picked {

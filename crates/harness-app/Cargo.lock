@@ -4357,6 +4357,7 @@ dependencies = [
  "agent-runtime",
  "anyhow",
  "assets",
+ "async-trait",
  "block2 0.6.2",
  "breadcrumbs",
  "chrono",

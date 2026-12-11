@@ -5,15 +5,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use context_server::oauth::{self, OAuthSession, WwwAuthenticate};
+use context_server::oauth::{self, OAuthSession};
 use context_server::transport::HttpTransport;
 use context_server::types::{requests, CallToolParams};
 use context_server::{ContextServer, ContextServerId};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, FutureExt as _, Shared};
 use futures::StreamExt as _;
 use gpui::AsyncApp;
 use linear::{Ticket, Tool};
 use serde_json::Value;
+
+use super::linear_auth::{self, Failure, LinearTokens, SessionKey, SessionStore};
 
 /// The credential entry holding the app's Linear sign-in (an
 /// [`OAuthSession`] as JSON), its own, apart from any other MCP client's.
@@ -45,12 +47,22 @@ const LIST_LIMIT: u32 = 50;
 /// How many labels the picker reads colors for (Linear's most per call).
 const LABEL_LIMIT: u32 = 250;
 
+/// Linear ended the sign-in (or it is gone): why, which sign-in
+/// ([`SignInEpoch`]) the call was made under, and the saved session Linear
+/// refused, if any (only that one is deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SignOut {
+    pub(crate) reason: String,
+    pub(crate) epoch: u64,
+    pub(crate) rejected: Option<SessionKey>,
+}
+
 /// Why a call to Linear did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinearError {
-    /// Not signed in, or the sign-in no longer works (and could not be
-    /// refreshed): sign in again.
-    SignedOut,
+    /// Linear ended the sign-in, or there is none: sign in again. A call
+    /// that only failed to renew it is a [`LinearError::Call`].
+    SignedOut(SignOut),
     /// Linear's MCP server no longer offers this tool.
     MissingTool(&'static str),
     Call(String),
@@ -59,7 +71,7 @@ pub(crate) enum LinearError {
 impl std::fmt::Display for LinearError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LinearError::SignedOut => write!(f, "signed out of Linear; sign in again in Settings → Factory"),
+            LinearError::SignedOut(s) => write!(f, "{}", linear_auth::ended_toast(&s.reason, None)),
             LinearError::MissingTool(name) => write!(f, "Linear's MCP server no longer offers `{name}`"),
             LinearError::Call(reason) => write!(f, "{reason}"),
         }
@@ -79,10 +91,19 @@ pub(crate) trait ToolCaller: Send + Sync {
     fn call(&self, name: &str, args: Value) -> BoxFuture<'static, Result<CallResult, LinearError>>;
 }
 
-/// Whether a failed call means the sign-in no longer works: the server
-/// answered 401 and the token could not be refreshed.
-pub(crate) fn signed_out(challenge: Option<&WwwAuthenticate>) -> bool {
-    challenge.is_some()
+/// What a failed call to `server` means for the sign-in held by `tokens`
+/// (see [`linear_auth::classify`]), given the renewals that had finished
+/// when the call began (`before`). `None` when it wasn't about the sign-in.
+fn sign_in_failure(server: &ContextServer, tokens: &LinearTokens, before: u64) -> Option<LinearError> {
+    let (generation, last) = tokens.last_refresh();
+    let failure = linear_auth::classify(server.auth_challenge().as_ref(), generation.saturating_sub(before), last.as_ref())?;
+    Some(match failure {
+        Failure::SignedOut { reason, rejected } => {
+            log::warn!("signed out of Linear: {reason}");
+            LinearError::SignedOut(SignOut { reason, epoch: tokens.epoch(), rejected })
+        }
+        Failure::Call(why) => LinearError::Call(why),
+    })
 }
 
 /// A connection to Linear's MCP server, with the tools it offers.
@@ -173,22 +194,27 @@ impl LinearConn {
 /// [`ToolCaller`] over Linear's MCP server.
 struct McpCaller {
     server: Arc<ContextServer>,
+    tokens: Arc<LinearTokens>,
 }
 
 impl ToolCaller for McpCaller {
     fn call(&self, name: &str, args: Value) -> BoxFuture<'static, Result<CallResult, LinearError>> {
         let server = self.server.clone();
+        let tokens = self.tokens.clone();
         let params = CallToolParams { name: name.to_string(), arguments: Some(args), meta: None };
         Box::pin(async move {
-            let client = server.client().ok_or(LinearError::SignedOut)?;
+            let client = server
+                .client()
+                .ok_or_else(|| LinearError::Call("The connection to Linear closed. Try again.".to_string()))?;
+            let before = tokens.generation();
             match client.request::<requests::CallTool>(params).await {
                 Ok(response) => Ok(CallResult {
                     text: response.text_contents(),
                     structured: response.structured_content,
                     is_error: response.is_error.unwrap_or(false),
                 }),
-                Err(_) if signed_out(server.auth_challenge().as_ref()) => Err(LinearError::SignedOut),
-                Err(e) => Err(LinearError::Call(format!("{e:#}"))),
+                Err(e) => Err(sign_in_failure(&server, &tokens, before)
+                    .unwrap_or_else(|| LinearError::Call(format!("Couldn't reach Linear ({e:#}). Try again.")))),
             }
         })
     }
@@ -213,11 +239,17 @@ impl SignInEpoch {
     }
 }
 
-/// The saved sign-in, if there is one that reads.
-pub(crate) async fn load_session(cx: &AsyncApp) -> Option<OAuthSession> {
+/// The saved sign-in: `Ok(None)` when there is none, `Err` when there is
+/// one that can't be read or parsed (never taken for "signed out").
+pub(crate) async fn load_session(cx: &AsyncApp) -> Result<Option<OAuthSession>, String> {
     let read = cx.update(|cx| cx.read_credentials(CREDENTIALS_URL));
-    let (_, bytes) = read.await.ok().flatten()?;
-    serde_json::from_slice(&bytes).ok()
+    match read.await {
+        Ok(None) => Ok(None),
+        Ok(Some((_, bytes))) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("it doesn't read as a sign-in: {e}")),
+        Err(e) => Err(format!("{e:#}")),
+    }
 }
 
 pub(crate) async fn store_session(session: &OAuthSession, cx: &AsyncApp) -> anyhow::Result<()> {
@@ -233,55 +265,127 @@ fn server_url() -> url::Url {
     url::Url::parse(linear::SERVER).expect("a valid URL")
 }
 
-/// Connect with the saved sign-in: [`LinearError::SignedOut`] when there is
-/// none, or Linear no longer takes it. A refreshed token is saved again.
-pub(crate) async fn connect(epoch: SignInEpoch, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
-    let connected = epoch.current();
-    let session = load_session(cx).await.ok_or(LinearError::SignedOut)?;
-    let http = crate::linear_http::linear_http_client();
-    let (refreshed_tx, mut refreshed_rx) = futures::channel::mpsc::unbounded::<OAuthSession>();
-    cx.spawn(async move |cx| {
-        while let Some(session) = refreshed_rx.next().await {
-            // Signed out since: the refreshed session is not saved back.
-            if !epoch.is_current(connected) {
-                continue;
+/// What [`KeychainStore`] asks the app to do with the saved sign-in.
+enum StoreOp {
+    Load(futures::channel::oneshot::Sender<Result<Option<OAuthSession>, String>>),
+    Save(Box<OAuthSession>, futures::channel::oneshot::Sender<Result<(), String>>),
+}
+
+/// The Keychain as a [`SessionStore`]: reads and writes run on the app's
+/// thread (the credential calls need it), asked over a channel from the
+/// token provider, which runs anywhere.
+struct KeychainStore {
+    ops: futures::channel::mpsc::UnboundedSender<StoreOp>,
+}
+
+impl KeychainStore {
+    /// A store for the sign-in `connected` of `epoch`: a renewal is saved
+    /// only while that sign-in is current.
+    fn new(epoch: SignInEpoch, connected: u64, cx: &mut AsyncApp) -> Self {
+        let (ops, mut rx) = futures::channel::mpsc::unbounded::<StoreOp>();
+        cx.spawn(async move |cx| {
+            while let Some(op) = rx.next().await {
+                match op {
+                    StoreOp::Load(reply) => {
+                        reply.send(load_session(cx).await).ok();
+                    }
+                    StoreOp::Save(session, reply) => {
+                        // Signed out (or in again) since: not saved back.
+                        let saved = if epoch.is_current(connected) {
+                            store_session(&session, cx).await.map_err(|e| format!("{e:#}"))
+                        } else {
+                            Ok(())
+                        };
+                        reply.send(saved).ok();
+                    }
+                }
             }
-            if let Err(e) = store_session(&session, cx).await {
-                log::warn!("could not save the refreshed Linear sign-in: {e:#}");
-            }
+        })
+        .detach();
+        KeychainStore { ops }
+    }
+}
+
+impl SessionStore for KeychainStore {
+    fn load(&self) -> BoxFuture<'static, Result<Option<OAuthSession>, String>> {
+        let (reply, answer) = futures::channel::oneshot::channel();
+        let sent = self.ops.unbounded_send(StoreOp::Load(reply));
+        async move {
+            sent.map_err(|_| "the app is closing".to_string())?;
+            answer.await.map_err(|_| "the app is closing".to_string())?
         }
-    })
-    .detach();
-    let provider = Arc::new(oauth::McpOAuthTokenProvider::new(session, http.clone(), Some(refreshed_tx)));
+        .boxed()
+    }
+
+    fn save(&self, session: OAuthSession) -> BoxFuture<'static, Result<(), String>> {
+        let (reply, answer) = futures::channel::oneshot::channel();
+        let sent = self.ops.unbounded_send(StoreOp::Save(Box::new(session), reply));
+        async move {
+            sent.map_err(|_| "the app is closing".to_string())?;
+            answer.await.map_err(|_| "the app is closing".to_string())?
+        }
+        .boxed()
+    }
+}
+
+/// Connect with the sign-in's token provider `tokens` (made from the saved
+/// sign-in when there is none for the current sign-in yet). Returns the
+/// provider it used, to be kept for the next connect, with the connection
+/// or why there is none: [`LinearError::SignedOut`] when there is no saved
+/// sign-in or Linear ended it.
+pub(crate) async fn connect(
+    tokens: Option<Arc<LinearTokens>>,
+    epoch: SignInEpoch,
+    cx: &mut AsyncApp,
+) -> (Option<Arc<LinearTokens>>, Result<LinearConn, LinearError>) {
+    let connected = epoch.current();
+    let http = crate::linear_http::linear_http_client();
+    let tokens = match tokens.filter(|t| t.epoch() == connected) {
+        Some(tokens) => tokens,
+        None => match load_session(cx).await {
+            Ok(Some(session)) => {
+                let store = Arc::new(KeychainStore::new(epoch.clone(), connected, cx));
+                Arc::new(LinearTokens::new(session, http.clone(), store, connected))
+            }
+            Ok(None) => {
+                let gone = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.to_string(), epoch: connected, rejected: None };
+                return (None, Err(LinearError::SignedOut(gone)));
+            }
+            Err(e) => {
+                return (None, Err(LinearError::Call(format!("Couldn't read the Linear sign-in from the Keychain ({e})."))));
+            }
+        },
+    };
     let transport = HttpTransport::new_with_token_provider(
         http,
         linear::SERVER.to_string(),
         Default::default(),
         cx.background_executor().clone(),
-        Some(provider),
+        Some(tokens.clone()),
     );
     let server = Arc::new(ContextServer::new_with_timeout(
         ContextServerId("linear".into()),
         Arc::new(transport),
         Some(CALL_TIMEOUT),
     ));
+    let before = tokens.generation();
     if let Err(e) = server.start(cx).await {
-        return Err(if signed_out(server.auth_challenge().as_ref()) {
-            LinearError::SignedOut
-        } else {
-            LinearError::Call(format!("could not reach Linear: {e:#}"))
-        });
+        let failed = sign_in_failure(&server, &tokens, before)
+            .unwrap_or_else(|| LinearError::Call(format!("Couldn't reach Linear ({e:#}). Try again.")));
+        return (Some(tokens), Err(failed));
     }
-    let client = server.client().ok_or(LinearError::SignedOut)?;
-    let tools = client
+    let Some(client) = server.client() else {
+        return (Some(tokens), Err(LinearError::Call("The connection to Linear closed. Try again.".to_string())));
+    };
+    let listed = client
         .request::<requests::ListTools>(())
         .await
-        .map_err(|e| LinearError::Call(format!("could not list Linear's tools: {e:#}")))?
-        .tools
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    Ok(LinearConn::new(Arc::new(McpCaller { server }), tools))
+        .map_err(|e| LinearError::Call(format!("Couldn't list Linear's tools ({e:#}). Try again.")));
+    let result = listed.map(|listed| {
+        let tools = listed.tools.into_iter().map(|t| t.name).collect();
+        LinearConn::new(Arc::new(McpCaller { server, tokens: tokens.clone() }), tools)
+    });
+    (Some(tokens), result)
 }
 
 /// The dynamic client registration this app sends: Zed's, named
@@ -432,8 +536,18 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
 pub(crate) struct LinearState {
     pub(crate) signed_in: Option<bool>,
     pub(crate) signing_in: bool,
+    /// How the last sign-in ended, while the user hasn't signed in again
+    /// (from `linear-sign-in.json`): New Task and Settings warn with it.
+    pub(crate) ended: Option<linear_auth::Ended>,
+    /// The saved sign-in exists but can't be read: why.
+    pub(crate) unreadable: Option<String>,
     /// The open connection, kept between the picker's calls.
     conn: Option<LinearConn>,
+    /// The connect under way, shared by every call that needs it, so only
+    /// one connection is opened at a time.
+    connecting: Option<Shared<gpui::Task<Result<LinearConn, LinearError>>>>,
+    /// The current sign-in's token provider, shared by its connections.
+    tokens: Option<Arc<LinearTokens>>,
     /// The picker's last results, and why there are none.
     pub(crate) results: Vec<Ticket>,
     pub(crate) note: Option<String>,
@@ -465,6 +579,25 @@ pub(crate) struct LinearState {
 }
 
 impl LinearState {
+    /// Drop the connection and the provider: the sign-in they belong to
+    /// ended (call after [`SignInEpoch::end`]).
+    fn drop_sign_in(&mut self) {
+        self.conn = None;
+        self.connecting = None;
+        self.tokens = None;
+    }
+
+    /// The warning New Task and Settings show while the sign-in is gone.
+    pub(crate) fn warning(&self) -> Option<String> {
+        if self.signed_in == Some(true) {
+            return None;
+        }
+        if let Some(e) = &self.unreadable {
+            return Some(format!("Couldn't read the Linear sign-in from the Keychain ({e})."));
+        }
+        self.ended.as_ref().map(|ended| format!("Signed out of Linear ({}).", ended.reason))
+    }
+
     /// A GitHub issue was picked: drop the search or pick in flight, so its
     /// late answer can't replace that pick, and stop its spinner.
     pub(crate) fn cancel(&mut self) {
@@ -621,26 +754,120 @@ pub(crate) fn step_highlight(current: usize, len: usize, down: bool) -> usize {
     }
 }
 
-/// The connection to use: the kept one, else a new one.
-async fn conn_or_connect(kept: Option<LinearConn>, epoch: SignInEpoch, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
-    match kept {
-        Some(conn) => Ok(conn),
-        None => connect(epoch, cx).await,
-    }
-}
 
 impl super::HarnessWorkspace {
-    /// Read whether a Linear sign-in is saved (no call to Linear).
+    /// The connection to use: the kept one, else the connect under way,
+    /// else a new one. A connect keeps its connection and provider for the
+    /// sign-in it began under.
+    fn linear_conn(&mut self, cx: &mut gpui::Context<Self>) -> Shared<gpui::Task<Result<LinearConn, LinearError>>> {
+        if let Some(conn) = self.linear.conn.clone() {
+            return gpui::Task::ready(Ok(conn)).shared();
+        }
+        if let Some(connecting) = self.linear.connecting.clone().filter(|c| c.peek().is_none()) {
+            return connecting;
+        }
+        let epoch = self.linear.epoch.clone();
+        let connected = epoch.current();
+        let tokens = self.linear.tokens.clone();
+        let connecting = cx
+            .spawn(async move |ws, cx| {
+                let (tokens, result) = connect(tokens, epoch, cx).await;
+                ws.update(cx, |ws, _| {
+                    if ws.linear.epoch.is_current(connected) {
+                        if tokens.is_some() {
+                            ws.linear.tokens = tokens;
+                        }
+                        if let Ok(conn) = &result {
+                            ws.linear.conn = Some(conn.clone());
+                        }
+                    }
+                })
+                .ok();
+                result
+            })
+            .shared();
+        self.linear.connecting = Some(connecting.clone());
+        connecting
+    }
+
+    /// Where the Linear sign-in stands (no call to Linear): at launch, and
+    /// each time New Task opens. A sign-in that is gone, however it went,
+    /// is said once in a toast and stays as a warning in New Task and
+    /// Settings ([`linear_auth::standing`]).
     pub(crate) fn linear_check_signed_in(&mut self, cx: &mut gpui::Context<Self>) {
+        let checked = self.linear.epoch.current();
         cx.spawn(async move |ws, cx| {
-            let saved = load_session(cx).await.is_some();
+            let saved = load_session(cx).await;
             ws.update(cx, |ws, cx| {
-                ws.linear.signed_in = Some(saved);
+                // Signed in or out since: this read is stale.
+                if !ws.linear.epoch.is_current(checked) || ws.linear.signing_in {
+                    return;
+                }
+                ws.linear_apply_standing(linear_auth::Keychain::of(&saved), cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn linear_apply_standing(&mut self, keychain: linear_auth::Keychain, cx: &mut gpui::Context<Self>) {
+        use linear_auth::Standing;
+        let path = linear_auth::record_path(&self.data_dir);
+        let (standing, write) = linear_auth::standing(&linear_auth::read_record(&path), &keychain, &linear_auth::now_rfc3339());
+        if let Some(record) = write {
+            linear_auth::write_record(&path, &record);
+        }
+        let was = self.linear.signed_in;
+        let signed_in = standing == Standing::SignedIn;
+        if was == Some(true) && !signed_in {
+            // The entry went while signed in: its refreshes aren't saved, and
+            // the search New Task just began is dropped (it would only find
+            // the same thing out again).
+            self.linear.epoch.end();
+            self.linear.drop_sign_in();
+            self.linear.cancel();
+            self.linear.note = None;
+            self.linear.results.clear();
+            self.linear.highlight = 0;
+        }
+        self.linear.signed_in = Some(signed_in);
+        match standing {
+            Standing::SignedIn | Standing::SignedOut => {
+                self.linear.ended = None;
+                self.linear.unreadable = None;
+            }
+            Standing::Gone { ended, toast } => {
+                if toast {
+                    log::warn!("signed out of Linear: {}", ended.reason);
+                    self.raise_linear_toast(linear_auth::ended_toast(&ended.reason, None));
+                }
+                self.linear.ended = Some(ended);
+                self.linear.unreadable = None;
+            }
+            Standing::Unreadable(e) => {
+                if self.linear.unreadable.as_ref() != Some(&e) {
+                    log::warn!("couldn't read the Linear sign-in from the Keychain: {e}");
+                    self.raise_linear_toast(format!("Couldn't read the Linear sign-in from the Keychain ({e})."));
+                }
+                self.linear.unreadable = Some(e);
+            }
+        }
+        // Signed in since New Task opened: its search skipped Linear.
+        if was != Some(true) && signed_in && self.new_task.is_some() {
+            self.linear_search(cx);
+        }
+    }
+
+    /// A toast about the Linear sign-in, kept beside a failure already
+    /// showing (at launch, a broken workflow file's).
+    fn raise_linear_toast(&mut self, toast: String) {
+        if self.note_failed && !self.note.is_empty() && !self.note.contains(&toast) {
+            let both = format!("{} {toast}", self.note);
+            self.set_error_note(both);
+        } else {
+            self.set_error_note(toast);
+        }
     }
 
     /// **Sign in with Linear**: the browser flow, then signed in.
@@ -659,12 +886,19 @@ impl super::HarnessWorkspace {
                     Ok(()) => {
                         // Connections of an earlier sign-in end with it.
                         ws.linear.epoch.end();
-                        ws.linear.conn = None;
+                        ws.linear.drop_sign_in();
                         // The new sign-in may be another workspace.
                         ws.linear.label_colors.clear();
                         ws.linear.avatars.clear();
                         ws.linear.signed_in = Some(true);
+                        ws.linear.ended = None;
+                        ws.linear.unreadable = None;
+                        let path = linear_auth::record_path(&ws.data_dir);
+                        linear_auth::write_record(&path, &linear_auth::SignInRecord::signed_in());
                         ws.set_note("Signed in to Linear.".to_string());
+                        if ws.new_task.is_some() {
+                            ws.linear_search(cx);
+                        }
                     }
                     Err(e) => ws.set_error_note(format!("Linear sign-in failed: {e:#}")),
                 }
@@ -675,14 +909,26 @@ impl super::HarnessWorkspace {
         .detach();
     }
 
-    /// **Sign out**: forget the saved sign-in.
+    /// **Sign out**: forget the saved sign-in. A deliberate sign-out warns
+    /// nowhere, in this instance or another.
     pub(crate) fn linear_sign_out(&mut self, cx: &mut gpui::Context<Self>) {
         // No refresh begun before this is saved after it, and no call reuses
         // the old connection.
         self.linear.epoch.end();
-        self.linear.conn = None;
+        self.linear.drop_sign_in();
+        self.linear.ended = None;
+        self.linear.unreadable = None;
+        // Recorded first, so another instance that finds the entry gone
+        // knows it was on purpose.
+        let path = linear_auth::record_path(&self.data_dir);
+        linear_auth::write_record(&path, &linear_auth::SignInRecord::signed_out());
         cx.spawn(async move |ws, cx| {
-            let result = delete_session(cx).await;
+            // The Keychain refuses to delete an entry that is already gone
+            // (a sign-in that ended elsewhere): that is signed out too.
+            let result = match delete_session(cx).await {
+                Err(e) if !matches!(load_session(cx).await, Ok(None)) => Err(e),
+                _ => Ok(()),
+            };
             ws.update(cx, |ws, cx| {
                 match result {
                     Ok(()) => {
@@ -727,16 +973,17 @@ impl super::HarnessWorkspace {
         }
         self.linear.loading = true;
         self.linear.note = None;
-        let kept = self.linear.conn.clone();
-        let epoch = self.linear.epoch.clone();
         let need_colors = self.linear.label_colors.is_empty();
         cx.notify();
         cx.spawn(async move |ws, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            if ws.update(cx, |ws, _| ws.linear.seq != seq).unwrap_or(true) {
+            let Ok(conn) = ws.update(cx, |ws, cx| (ws.linear.seq == seq).then(|| ws.linear_conn(cx))) else {
                 return;
-            }
-            let (conn, found, colors) = match conn_or_connect(kept, epoch, cx).await {
+            };
+            let Some(conn) = conn else {
+                return;
+            };
+            let (found, colors) = match conn.await {
                 Ok(conn) => {
                     let found = search(&conn, &label, &query).await;
                     // Colors are a nicety: without them labels are still listed.
@@ -744,18 +991,15 @@ impl super::HarnessWorkspace {
                         (Ok(_), true) => conn.label_colors().await.unwrap_or_default(),
                         _ => Vec::new(),
                     };
-                    (Some(conn), found, colors)
+                    (found, colors)
                 }
-                Err(e) => (None, Err(e), Vec::new()),
+                Err(e) => (Err(e), Vec::new()),
             };
             ws.update(cx, |ws, cx| {
                 if ws.linear.seq != seq {
                     return;
                 }
                 ws.linear.loading = false;
-                if conn.is_some() {
-                    ws.linear.conn = conn;
-                }
                 ws.linear.label_colors.extend(colors);
                 match found {
                     Ok(found) => {
@@ -810,6 +1054,16 @@ impl super::HarnessWorkspace {
         if tickets.is_empty() && users.is_empty() {
             return;
         }
+        // A row is left as it was, but a sign-in Linear ended says so.
+        fn enrich_failed(ws: &gpui::WeakEntity<super::HarnessWorkspace>, e: LinearError, cx: &mut AsyncApp) {
+            if let LinearError::SignedOut(out) = e {
+                ws.update(cx, |ws, cx| {
+                    ws.linear_signed_out(out, None, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        }
         cx.spawn(async move |ws, cx| {
             let current = |ws: &gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
                 ws.update(cx, |ws, _| ws.linear.seq == seq).unwrap_or(false)
@@ -821,7 +1075,7 @@ impl super::HarnessWorkspace {
                 let photo = match conn.avatar_url(&user).await {
                     Ok(Some(url)) => fetch_avatar(url).await,
                     Ok(None) => None,
-                    Err(_) => return,
+                    Err(e) => return enrich_failed(&ws, e, cx),
                 };
                 ws.update(cx, |ws, cx| {
                     ws.linear.avatars.insert(user, photo);
@@ -837,9 +1091,9 @@ impl super::HarnessWorkspace {
                     Ok(listed) if listed.is_empty() => Vec::new(),
                     Ok(listed) => match conn.open_blockers(&listed).await {
                         Ok(open) => open,
-                        Err(_) => return,
+                        Err(e) => return enrich_failed(&ws, e, cx),
                     },
-                    Err(_) => return,
+                    Err(e) => return enrich_failed(&ws, e, cx),
                 };
                 ws.update(cx, |ws, cx| {
                     ws.linear.blockers.insert(identifier, open);
@@ -887,15 +1141,14 @@ impl super::HarnessWorkspace {
         let seq = self.linear.seq;
         self.linear.loading = true;
         self.linear.note = None;
-        let kept = self.linear.conn.clone();
-        let epoch = self.linear.epoch.clone();
+        let conn = self.linear_conn(cx);
         cx.notify();
         cx.spawn_in(window, async move |ws, cx| {
-            let (conn, found) = match conn_or_connect(kept, epoch, cx).await {
+            let found = match conn.await {
                 Ok(conn) => {
                     // Picked, a ticket's `blocked_by` holds only what blocks
                     // it right now.
-                    let found = match conn.ticket(&identifier).await {
+                    match conn.ticket(&identifier).await {
                         Ok(Some(mut ticket)) => match conn.open_blockers(&ticket.blocked_by).await {
                             Ok(open) => {
                                 ticket.blocked_by = open;
@@ -904,19 +1157,15 @@ impl super::HarnessWorkspace {
                             Err(e) => Err(e),
                         },
                         other => other,
-                    };
-                    (Some(conn), found)
+                    }
                 }
-                Err(e) => (None, Err(e)),
+                Err(e) => Err(e),
             };
             ws.update_in(cx, |ws, window, cx| {
                 if ws.linear.seq != seq {
                     return;
                 }
                 ws.linear.loading = false;
-                if conn.is_some() {
-                    ws.linear.conn = conn;
-                }
                 match found {
                     Ok(Some(ticket)) => {
                         ws.linear.blockers.insert(ticket.identifier.clone(), ticket.blocked_by.clone());
@@ -966,13 +1215,23 @@ impl super::HarnessWorkspace {
         cx.notify();
     }
 
-    /// A picker call failed: say why in the picker.
+    /// A picker call failed: say why in the picker. Only Linear ending the
+    /// sign-in signs out; otherwise the sign-in stays and the next call
+    /// connects again.
     fn linear_failed(&mut self, e: LinearError, cx: &mut gpui::Context<Self>) {
-        if e == LinearError::SignedOut {
-            self.linear_signed_out(cx);
-        }
         self.linear.conn = None;
-        self.linear.note = Some(e.to_string());
+        self.linear.note = Some(match e {
+            LinearError::SignedOut(out) if !self.linear.epoch.is_current(out.epoch) => {
+                // An earlier sign-in's call: the current one is untouched.
+                "Couldn't reach Linear. Try again.".to_string()
+            }
+            LinearError::SignedOut(out) => {
+                let note = LinearError::SignedOut(out.clone()).to_string();
+                self.linear_signed_out(out, None, cx);
+                note
+            }
+            e => e.to_string(),
+        });
         self.linear.none_found = false;
     }
 
@@ -1020,19 +1279,19 @@ impl super::HarnessWorkspace {
                     continue;
                 }
             };
-            let kept = self.linear.conn.clone();
-            let epoch = self.linear.epoch.clone();
+            // One connect for every comment of this flush.
+            let conn = self.linear_conn(cx);
             cx.spawn(async move |ws, cx| {
-                let posted = match conn_or_connect(kept, epoch, cx).await {
-                    Ok(conn) => conn.comment(&ticket.id, &body).await.map(|()| conn),
+                let posted = match conn.await {
+                    Ok(conn) => conn.comment(&ticket.id, &body).await,
                     Err(e) => Err(e),
                 };
                 ws.update(cx, |ws, cx| {
                     match posted {
-                        Ok(conn) => ws.linear.conn = Some(conn),
-                        Err(LinearError::SignedOut) => {
-                            ws.linear_signed_out(cx);
-                            ws.set_error_note(format!("Signed out of Linear; {} didn't get its comment.", ticket.identifier));
+                        Ok(()) => {}
+                        Err(LinearError::SignedOut(out)) => {
+                            let also = format!("{} didn't get its comment.", ticket.identifier);
+                            ws.linear_signed_out(out, Some(also), cx);
                         }
                         Err(e) => {
                             ws.linear.conn = None;
@@ -1047,21 +1306,85 @@ impl super::HarnessWorkspace {
         }
     }
 
-    /// A call came back [`LinearError::SignedOut`]: the saved sign-in no
-    /// longer works, so it goes, and Settings says signed out.
-    pub(crate) fn linear_signed_out(&mut self, cx: &mut gpui::Context<Self>) {
-        self.linear.signed_in = Some(false);
+    /// A call came back [`LinearError::SignedOut`]: Linear ended the
+    /// sign-in (or it is gone). The saved sign-in is deleted only if it is
+    /// still the one Linear refused, and kept if another instance saved a
+    /// newer one. The user is told, with why ([`linear_auth::Ended`]), in a
+    /// toast now and in New Task and Settings until they sign in again;
+    /// `also` adds what the failure cost. A failure from an earlier sign-in
+    /// changes nothing.
+    pub(crate) fn linear_signed_out(&mut self, out: SignOut, also: Option<String>, cx: &mut gpui::Context<Self>) {
+        if !self.linear.epoch.is_current(out.epoch) {
+            return;
+        }
         self.linear.epoch.end();
-        self.linear.conn = None;
+        let after = self.linear.epoch.current();
+        self.linear.drop_sign_in();
+        self.linear.signed_in = Some(false);
         // gh may keep the picker open: its Linear rows can't be picked now.
         self.linear.results.clear();
         self.linear.highlight = 0;
-        cx.spawn(async move |_, cx| {
-            if let Err(e) = delete_session(cx).await {
+        let epoch = self.linear.epoch.clone();
+        cx.spawn(async move |ws, cx| {
+            let saved = load_session(cx).await;
+            let then = linear_auth::after_rejection(&saved, out.rejected.as_ref());
+            if then == linear_auth::AfterRejection::Delete
+                && epoch.is_current(after)
+                && let Err(e) = delete_session(cx).await
+            {
                 log::warn!("could not forget the Linear sign-in: {e:#}");
             }
+            ws.update(cx, |ws, cx| {
+                // Signed in or out since: that sign-in is what counts.
+                if !ws.linear.epoch.is_current(after) {
+                    return;
+                }
+                match then {
+                    linear_auth::AfterRejection::Adopt => {
+                        // Another instance's newer sign-in: the next call uses it.
+                        log::info!("kept the Linear sign-in another instance saved");
+                        ws.linear.signed_in = Some(true);
+                        ws.linear.note = None;
+                        if let Some(also) = also {
+                            ws.set_error_note(format!("Couldn't reach Linear: {also} Try again."));
+                        }
+                        if ws.new_task.is_some() {
+                            ws.linear_search(cx);
+                        }
+                    }
+                    linear_auth::AfterRejection::Unreadable(e) => {
+                        log::warn!("couldn't read the Linear sign-in from the Keychain: {e}");
+                        ws.linear.unreadable = Some(e.clone());
+                        ws.set_error_note(format!("Couldn't read the Linear sign-in from the Keychain ({e})."));
+                    }
+                    linear_auth::AfterRejection::Delete | linear_auth::AfterRejection::AlreadyGone => {
+                        ws.linear_ended(&out.reason, also.as_deref());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// The sign-in ended: recorded with why, and said once. Nothing to say
+    /// when the user had signed out on purpose (or never signed in), beyond
+    /// what it cost (`also`).
+    fn linear_ended(&mut self, reason: &str, also: Option<&str>) {
+        let path = linear_auth::record_path(&self.data_dir);
+        let mut record = linear_auth::read_record(&path);
+        if !record.signed_in {
+            if let Some(also) = also {
+                self.set_error_note(format!("Not signed in to Linear: {also}"));
+            }
+            return;
+        }
+        let ended = linear_auth::Ended { reason: reason.to_string(), at: linear_auth::now_rfc3339(), announced: true };
+        record.ended = Some(ended.clone());
+        linear_auth::write_record(&path, &record);
+        self.linear.ended = Some(ended);
+        self.set_error_note(linear_auth::ended_toast(reason, also));
     }
 }
 
@@ -1409,13 +1732,52 @@ mod tests {
     #[test]
     fn an_invalid_token_signs_out() {
         use context_server::oauth::{BearerError, WwwAuthenticate};
+        use linear_auth::{classify, Refresh};
         let challenge = |error| WwwAuthenticate { resource_metadata: None, scope: None, error, error_description: None };
-        assert!(signed_out(Some(&challenge(Some(BearerError::InvalidToken)))));
-        assert!(signed_out(Some(&challenge(None))), "any 401 the token couldn't fix");
-        assert!(!signed_out(None));
+        let refused = Refresh::Rejected { code: "invalid_grant".into(), key: key("r") };
+        let invalid = challenge(Some(BearerError::InvalidToken));
+        assert!(matches!(classify(Some(&invalid), 1, Some(&refused)), Some(Failure::SignedOut { .. })));
+        // A 401 the token couldn't fix only because Linear couldn't be
+        // reached keeps the sign-in.
+        let offline = Refresh::Transient("timed out".into());
+        assert!(matches!(classify(Some(&challenge(None)), 1, Some(&offline)), Some(Failure::Call(_))));
+        assert_eq!(classify(None, 1, Some(&refused)), None);
         // And a call that comes back signed out says so.
-        let (conn, _) = conn(vec![("list_issues", Err(LinearError::SignedOut))], &ALL);
-        assert_eq!(futures::executor::block_on(conn.tickets(None, Some("x"))), Err(LinearError::SignedOut));
+        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None };
+        let (conn, _) = conn(vec![("list_issues", Err(LinearError::SignedOut(out.clone())))], &ALL);
+        assert_eq!(futures::executor::block_on(conn.tickets(None, Some("x"))), Err(LinearError::SignedOut(out.clone())));
+        assert_eq!(
+            LinearError::SignedOut(out).to_string(),
+            "Signed out of Linear (Linear ended the sign-in (invalid_grant)). Sign in again in Settings → Factory."
+        );
+    }
+
+    fn key(refresh: &str) -> SessionKey {
+        SessionKey::of(&OAuthSession {
+            token_endpoint: url::Url::parse("https://mcp.linear.app/token").unwrap(),
+            resource: url::Url::parse("https://mcp.linear.app/mcp").unwrap(),
+            client_registration: oauth::OAuthClientRegistration { client_id: "c".into(), client_secret: None },
+            tokens: oauth::OAuthTokens { access_token: "a".into(), refresh_token: Some(refresh.into()), expires_at: None },
+        })
+    }
+
+    #[test]
+    fn the_warning_says_why_until_signed_in_again() {
+        let mut linear = LinearState { signed_in: Some(false), ..Default::default() };
+        assert_eq!(linear.warning(), None, "never signed in: no warning");
+        linear.ended = Some(linear_auth::Ended {
+            reason: linear_auth::REMOVED_ELSEWHERE.into(),
+            at: "2026-12-11T23:14:32Z".into(),
+            announced: true,
+        });
+        assert_eq!(
+            linear.warning().as_deref(),
+            Some("Signed out of Linear (the Keychain entry was removed outside this app).")
+        );
+        linear.unreadable = Some("bad json".into());
+        assert_eq!(linear.warning().as_deref(), Some("Couldn't read the Linear sign-in from the Keychain (bad json)."));
+        linear.signed_in = Some(true);
+        assert_eq!(linear.warning(), None);
     }
 
     fn picked(identifier: &str) -> linear::Ticket {
