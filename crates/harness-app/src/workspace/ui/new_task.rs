@@ -556,7 +556,8 @@ impl HarnessWorkspace {
     }
 
     /// The workflow step's "Workflow" dropdown, its permission level on the
-    /// box, then the Review agent dropdown when the workflow reviews.
+    /// box, the Agent dropdown, then the Review agent dropdown when the
+    /// workflow reviews.
     fn render_new_task_workflows(&self, list_w: Pixels, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::workspace::workflow_edit::permissions_warning;
         let bp = self.new_task_workflow();
@@ -571,6 +572,7 @@ impl HarnessWorkspace {
                 detail: None,
                 icon: None,
                 chosen: w.name == chosen,
+                unavailable: false,
             })
             .collect();
         let shown = div()
@@ -609,7 +611,86 @@ impl HarnessWorkspace {
                     .and_then(permissions_warning)
                     .map(|w| div().text_xs().text_color(hx.amber).child(w)),
             )
+            .child(self.render_new_task_primary_agent(list_w, hx, cx))
             .children(self.render_new_task_review_agent(list_w, hx, cx))
+    }
+
+    /// "Agent": the agent the run's task runs on, and with it every stage
+    /// without an agent of its own. Starts on the default agent; a workflow
+    /// whose stages all name their agent shows that one, fixed.
+    fn render_new_task_primary_agent(&self, list_w: Pixels, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::workspace::factory::fixed_task_agent;
+        let label = field_label_info(
+            "Agent",
+            "new-task-agent-info",
+            "The agent that does the work. Each stage runs on it unless the workflow names another \
+             agent for that stage.",
+            hx,
+        );
+        let col = div().flex().flex_col().gap_1().mt_2().child(label);
+        let chosen = self.new_task_run_agent();
+        let default = default_enabled_agent(&self.prefs);
+        // Every agent on in Settings is listed; one the factory cannot run
+        // says why and is not picked.
+        let row = |kind: &AgentKind, chosen: bool| {
+            let unavailable = self.new_task_agent_unavailable(kind);
+            let detail = match unavailable {
+                Some(why) => Some(SharedString::from(why)),
+                None => (Some(kind) == default.as_ref()).then(|| SharedString::from("default")),
+            };
+            MenuRow {
+                label: agent_display(kind).into(),
+                detail,
+                icon: Some(agent_icon(kind, 14.0)),
+                chosen,
+                unavailable: unavailable.is_some(),
+            }
+        };
+        // The workflow names every stage's agent: nothing to pick.
+        if let Some(fixed) = self.new_task_workflow().and_then(fixed_task_agent) {
+            let shown = menu_row_content(
+                MenuRow { detail: Some("set by the workflow".into()), ..row(&fixed, true) },
+                hx,
+            );
+            return col
+                .child(
+                    div()
+                        .id("new-task-agent-fixed")
+                        .role(gpui::Role::Label)
+                        .aria_label(format!("Agent: {}, set by the workflow", agent_display(&fixed)))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(hx.border)
+                        .bg(hx.bg1)
+                        .text_sm()
+                        .text_color(hx.tx1)
+                        .child(shown),
+                )
+                .into_any_element();
+        }
+        let choices = self.new_task_primary_choices();
+        if choices.is_empty() {
+            return col
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(hx.amber)
+                        .child("No enabled agent the Factory can run. Install one or turn it on in Settings."),
+                )
+                .into_any_element();
+        }
+        let rows: Vec<MenuRow> = choices.iter().map(|k| row(k, Some(k) == chosen.as_ref())).collect();
+        let (shown, said) = match chosen.as_ref().filter(|k| choices.contains(k)) {
+            Some(kind) => (menu_row_content(row(kind, true), hx), agent_display(kind)),
+            None => (div().child("Pick an agent").into_any_element(), "Pick an agent".to_string()),
+        };
+        col.child(self.render_menu(NewTaskMenu::Agent, "Agent", false, shown, said, rows, list_w, hx, cx))
+            .into_any_element()
     }
 
     /// "Ticket", while signed in to Linear or gh: the picked ticket or issue
@@ -848,20 +929,28 @@ impl HarnessWorkspace {
             return None;
         }
         let chosen = self.new_task.as_ref()?.review_agent.clone();
-        let task_kind = default_enabled_agent(&self.prefs);
+        // "Other agent" and "Same as the task" follow the Agent dropdown.
+        let task_kind = self.new_task_run_agent();
         let choices = self.new_task_review_choices();
         let row = |choice: &Option<String>, label: &str| {
             let kind = review_kind(choice.as_deref(), task_kind.as_ref());
             // A named agent's label is its name already.
-            let detail = kind
-                .as_ref()
-                .filter(|_| choice.as_deref().is_none_or(|c| c == "same"))
-                .map(|k| SharedString::from(agent_display(k)));
+            let named = choice.as_deref().is_some_and(|c| c != "same");
+            // A named agent the factory cannot run is listed, saying why.
+            let unavailable = kind.as_ref().filter(|_| named).and_then(|k| self.new_task_agent_unavailable(k));
+            let detail = match unavailable {
+                Some(why) => Some(SharedString::from(why)),
+                None => kind
+                    .as_ref()
+                    .filter(|_| !named)
+                    .map(|k| SharedString::from(agent_display(k))),
+            };
             MenuRow {
                 label: label.to_string().into(),
                 detail,
                 icon: kind.map(|k| agent_icon(&k, 14.0)),
                 chosen: *choice == chosen,
+                unavailable: unavailable.is_some(),
             }
         };
         let rows: Vec<MenuRow> = choices.iter().map(|(choice, label)| row(choice, label)).collect();
@@ -885,8 +974,8 @@ impl HarnessWorkspace {
                 .child(field_label_info(
                     "Review agent",
                     "new-task-review-agent-info",
-                    "Who runs the workflow's review stage. Other agent is not the one that made the \
-                     change, for a second opinion.",
+                    "Who runs the workflow's review stage. Other agent is not the one picked above, \
+                     for a second opinion.",
                     hx,
                 ))
                 .child(self.render_menu(NewTaskMenu::ReviewAgent, "Review agent", false, shown, said, rows, list_w, hx, cx))
@@ -959,6 +1048,7 @@ impl HarnessWorkspace {
                 detail: None,
                 icon: None,
                 chosen: self.new_task_repos.contains(&r.name),
+                unavailable: false,
             })
             .collect();
         let shown = div().flex_1().min_w_0().truncate().child(summary.clone()).into_any_element();
@@ -1090,11 +1180,16 @@ impl HarnessWorkspace {
             }));
         for (i, row) in rows.into_iter().enumerate() {
             let chosen = row.chosen;
+            let unavailable = row.unavailable;
+            let aria = match (&row.detail, unavailable) {
+                (Some(why), true) => format!("{}, unavailable: {why}", row.label),
+                _ => row.label.to_string(),
+            };
             list = list.child(
                 div()
                     .id(gpui::SharedString::from(format!("new-task-menu-{}-{i}", menu as usize)))
                     .role(gpui::Role::ListBoxOption)
-                    .aria_label(row.label.clone())
+                    .aria_label(aria)
                     .aria_selected(chosen)
                     .when(i == highlight, |d| d.aria_active_descendant().bg(hx.surface_hover))
                     .flex()
@@ -1104,8 +1199,8 @@ impl HarnessWorkspace {
                     .h(px(32.0))
                     .px_2()
                     .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(hx.surface_hover))
+                    .when(unavailable, |d| d.opacity(0.6))
+                    .when(!unavailable, |d| d.cursor_pointer().hover(|d| d.bg(hx.surface_hover)))
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         cx.stop_propagation();
                         ws.pick_new_task_menu(Some(i), cx);
@@ -1201,6 +1296,8 @@ struct MenuRow {
     detail: Option<SharedString>,
     icon: Option<AnyElement>,
     chosen: bool,
+    /// Listed but not picked: greyed, its detail saying why.
+    unavailable: bool,
 }
 
 /// A dropdown row's icon, label and detail, as its list and its box show it.
@@ -1217,7 +1314,7 @@ fn menu_row_content(row: MenuRow, hx: &HarnessTheme) -> AnyElement {
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(project_name_color(row.chosen, hx))
+                .text_color(if row.unavailable { hx.tx2 } else { project_name_color(row.chosen, hx) })
                 .child(row.label),
         )
         .children(row.detail.map(|d| div().flex_none().text_xs().text_color(hx.tx2).child(d)))

@@ -38,14 +38,35 @@ const TAB_H: f32 = 28.0;
 const REVIEW_MAX_LINES: usize = 12;
 /// A line of the panels' text, as tall as the editor's line they replaced.
 const EDITOR_LINE_H: f32 = 22.0;
-/// The lines the pinned footer's feedback and answer boxes grow to before
-/// their text scrolls (they start at 2).
+/// The lines the pinned footer's feedback box grows to before its text
+/// scrolls (it starts at 2).
 pub(super) const NOTE_MAX_LINES: u32 = 5;
-/// The lines of a question or a hold's reason the footer shows before it
-/// scrolls.
-const FOOTER_TEXT_MAX_LINES: usize = 4;
+/// The lines the pinned footer's answer box starts at and grows to before
+/// its text scrolls: an agent's question often wants more than a line.
+pub(super) const ANSWER_LINES: (u32, u32) = (3, 8);
+/// What the open questions' heading says to do.
+const QUESTIONS_HINT: &str =
+    "Each starts on its recommendation. Keep it, pick another or write your own. A changed answer goes back to the stage with Send answers.";
+/// The most lines of a question or a hold's reason the footer shows before
+/// it scrolls, in a tall window ([`footer_text_max_h`]).
+const FOOTER_TEXT_MAX_LINES: usize = 12;
+/// The fewest it shows, however short the window.
+const FOOTER_TEXT_MIN_LINES: usize = 4;
+/// The share of the window's height the question or reason takes at most:
+/// the footer never shrinks, so the record above keeps the rest.
+const FOOTER_TEXT_WINDOW_SHARE: f32 = 0.2;
 /// A line of the footer's question or hold reason.
 const FOOTER_TEXT_LINE_H: f32 = 20.0;
+/// How tall the footer's question or hold reason grows before it scrolls,
+/// in a window `viewport_h` tall: [`FOOTER_TEXT_MAX_LINES`] lines, or a
+/// [`FOOTER_TEXT_WINDOW_SHARE`] of the window when that is less, but never
+/// under [`FOOTER_TEXT_MIN_LINES`] lines.
+pub(super) fn footer_text_max_h(viewport_h: f32) -> f32 {
+    let most = FOOTER_TEXT_MAX_LINES as f32 * FOOTER_TEXT_LINE_H;
+    let least = FOOTER_TEXT_MIN_LINES as f32 * FOOTER_TEXT_LINE_H;
+    (viewport_h * FOOTER_TEXT_WINDOW_SHARE).min(most).max(least)
+}
+
 /// A value box's padding and border around its text.
 const VALUE_BOX_CHROME_H: f32 = 10.0;
 /// The panels' text size: the record's `text_xs`.
@@ -716,13 +737,20 @@ impl HarnessWorkspace {
         // The review is for the stage the run stopped at, while this
         // instance can act on it; its controls are pinned under the record
         // ([`Self::render_factory_footer`]).
-        let review = self
-            .factory_stopped_action(e, &stage)
-            .filter(|action| {
-                matches!(run.state, RunState::AwaitingApproval { .. })
-                    && matches!(action, RowAction::Approve | RowAction::Review)
-            })
-            .and_then(|_| self.render_factory_review(pane, key, e, hx, cx));
+        let reviewing = self.factory_stopped_action(e, &stage).is_some_and(|action| {
+            matches!(run.state, RunState::AwaitingApproval { .. })
+                && matches!(action, RowAction::Approve | RowAction::Review)
+        });
+        let review = reviewing
+            .then(|| self.render_factory_review(pane, key, e, hx, cx))
+            .flatten();
+        // Its open questions lead: they are what the run waits on, and the
+        // review's outputs under them are what they are about.
+        let questions = pane
+            .answers
+            .as_ref()
+            .filter(|a| reviewing && a.run_id() == run.id && !a.questions().is_empty())
+            .map(|a| self.render_factory_questions(a, key, hx, cx));
         let rows: Vec<AnyElement> = indexes
             .iter()
             .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], panel_h, hx, cx))
@@ -742,6 +770,7 @@ impl HarnessWorkspace {
             .gap_3()
             .p_3()
             .child(header)
+            .children(questions.map(|q| card(hx).border_color(tint(hx.accent, 0.5)).child(q)))
             .children(review.map(|r| card(hx).child(r)))
             .children(verify)
             .children(attempts_card)
@@ -765,12 +794,13 @@ impl HarnessWorkspace {
         pane: &RunPane,
         key: &RunPaneKey,
         e: &BoardEntry,
+        viewport_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let stage = pane.open_stage.as_deref()?;
         let action = self.factory_stopped_action(e, stage)?;
-        self.render_factory_controls(pane, key, e, action, hx, cx)
+        self.render_factory_controls(pane, key, e, action, viewport_h, hx, cx)
     }
 
     /// What the chosen run's latest verify found ([`VerifyRecord`]): each
@@ -1377,15 +1407,18 @@ impl HarnessWorkspace {
     /// `None`; the caller checks the record is that stage's), pinned under
     /// the record: feedback and Approve for an approval, the question and
     /// the answer box for a question, the reason and its actions for a hold,
-    /// Retry for a stall or a failure. The feedback and answer boxes grow to
-    /// [`NOTE_MAX_LINES`] lines, the question and the reason to
-    /// [`FOOTER_TEXT_MAX_LINES`], then scroll, so the footer stays short.
+    /// Retry for a stall or a failure. The feedback box grows to
+    /// [`NOTE_MAX_LINES`] lines and the answer box to [`ANSWER_LINES`], the
+    /// question and the reason to [`footer_text_max_h`] of a window
+    /// `viewport_h` tall, then they scroll, so the record keeps its room.
+    #[allow(clippy::too_many_arguments)]
     fn render_factory_controls(
         &self,
         pane: &RunPane,
         key: &RunPaneKey,
         e: &BoardEntry,
         action: RowAction,
+        viewport_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1436,10 +1469,11 @@ impl HarnessWorkspace {
         };
         // Free text (a question, a hold's reason): up to a few lines, then
         // it scrolls in place.
+        let text_max_h = footer_text_max_h(viewport_h);
         let text_box = |id: &'static str, text: String| {
             let id = gpui::SharedString::from(id);
             contain_scroll(div().id(id.clone()), &pane.scroll(&id))
-                .max_h(px(FOOTER_TEXT_MAX_LINES as f32 * FOOTER_TEXT_LINE_H))
+                .max_h(px(text_max_h))
                 .overflow_y_scroll()
                 .text_sm()
                 .line_height(px(FOOTER_TEXT_LINE_H))
@@ -1536,11 +1570,49 @@ impl HarnessWorkspace {
                         ws.factory_send_from_view(&key, &run_id, true, window, cx)
                     }))
                 });
+                // Who asks, with Expand (a long question reads better in
+                // the reader) and Copy.
+                let stage = run_stage(&e.run);
+                let title = reader_title(&stage, None, "Question");
+                let source = question.clone();
+                let expand = quiet_button("factory-footer-question-expand", "Expand", true, false, hx)
+                    .tooltip(tip("Read this in a larger view"))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.open_factory_reader(title.clone(), source.clone(), &source, window, cx)
+                    }));
+                let asks = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(hx.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.accent)
+                            .child(format!("The {stage} stage is asking you")),
+                    )
+                    .child(expand)
+                    .child(copy_button("factory-footer-question-copy", question.clone(), hx, cx));
+                // The frame around the box, so its padding is not taken
+                // from the text's height.
+                let question_box = div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(tint(hx.accent, 0.4))
+                    .bg(tint(hx.accent, 0.06))
+                    .child(text_box("factory-footer-question", question.clone()));
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .child(text_box("factory-footer-question", question.clone()))
+                    .gap_2()
+                    .child(asks)
+                    .child(question_box)
                     .children(answer_box)
                     .child(hint_row(buttons.child(send), boxed))
             }
@@ -1701,12 +1773,6 @@ impl HarnessWorkspace {
                         .child(brief.actions.clone()),
                 )
                 .children(items)
-                .children(
-                    pane.answers
-                        .as_ref()
-                        .filter(|a| a.run_id() == e.run.id)
-                        .map(|a| self.render_factory_questions(a, key, hx, cx)),
-                )
                 .children(brief.moves_on_when.as_ref().map(|when| {
                     div()
                         .text_xs()
@@ -1717,16 +1783,48 @@ impl HarnessWorkspace {
         )
     }
 
-    /// A card per open question: the question, the recommendation and why,
-    /// a button per option (the picked one accented) and an "Other…" box
-    /// whose text, when there is some, is the answer instead.
+    /// The open questions, under a heading with their count: each one
+    /// numbered, in the record's larger text, its options as a column of
+    /// choices that wrap (the picked one marked, the recommended one
+    /// tagged), why that one is recommended, and a box for an answer of
+    /// one's own, whose text, when there is some, is the answer instead.
     fn render_factory_questions(
         &self,
         answers: &ReviewAnswers,
         key: &RunPaneKey,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        let count = answers.questions().len();
+        let heading = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx0)
+                            .child(if count == 1 { "A question for you" } else { "Questions for you" }),
+                    )
+                    .when(count > 1, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(tint(hx.accent, 0.16))
+                                .text_xs()
+                                .text_color(hx.accent)
+                                .child(count.to_string()),
+                        )
+                    }),
+            )
+            .child(div().text_xs().text_color(hx.tx1).child(QUESTIONS_HINT));
         let cards = answers.questions().iter().enumerate().map(|(i, q)| {
             let other = answers.other_text(i, cx);
             // A suggested answer that is not one of the options is offered
@@ -1737,32 +1835,22 @@ impl HarnessWorkspace {
             {
                 options.push(r.clone());
             }
-            let buttons = options.into_iter().enumerate().map(|(j, option)| {
+            let rows = options.into_iter().enumerate().map(|(j, option)| {
                 let picked = other.is_none() && answers.chosen[i].as_deref() == Some(option.as_str());
-                fv_button(
-                    gpui::SharedString::from(format!("factory-question-{i}-option-{j}")),
-                    option.clone(),
-                    picked,
-                    true,
-                    hx,
-                )
-                .aria_selected(picked)
-                .on_click(cx.listener({
-                    let key = key.clone();
-                    move |ws, _, window, cx| ws.pick_factory_answer(&key, i, &option, window, cx)
-                }))
-            });
-            let recommended = q.recommended.as_ref().map(|r| {
-                let text = match &q.why {
-                    Some(why) => format!("Recommended: {r}. {why}"),
-                    None => format!("Recommended: {r}"),
-                };
-                div().text_xs().text_color(hx.tx2).child(text)
+                let recommended = q.recommended.as_deref() == Some(option.as_str());
+                self.render_question_option(i, j, option, picked, recommended, key, hx, cx)
+            })
+            .collect::<Vec<_>>();
+            let why = q.why.as_ref().filter(|w| !w.trim().is_empty()).map(|why| {
+                div()
+                    .text_xs()
+                    .text_color(hx.tx1)
+                    .child(format!("Why the recommendation: {why}"))
             });
             // Enter sends the answers, as Send answers does, only while that
             // button shows and is enabled.
             let other_box = answers.other[i].as_ref().map(|editor| {
-                let input = super::new_task::task_input("Other…", editor, false, None, hx, cx);
+                let input = super::new_task::task_input("Your own answer", editor, false, None, hx, cx);
                 let (key, run_id) = (key.clone(), answers.run_id().to_string());
                 let typed = editor.clone();
                 input.on_action(cx.listener(move |ws, _: &::menu::Confirm, window, cx| {
@@ -1778,28 +1866,134 @@ impl HarnessWorkspace {
                     }
                 }))
             });
+            let number = div()
+                .flex_none()
+                .mt(px(1.0))
+                .size(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(tint(hx.accent, 0.16))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.accent)
+                .child((i + 1).to_string());
             div()
                 .id(gpui::SharedString::from(format!("factory-question-{i}")))
                 .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(hx.border)
-                .bg(hx.bg0)
+                .gap_2p5()
+                .pt_3()
+                .when(i > 0, |d| d.border_t_1().border_color(hx.border))
+                .child(number)
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(hx.tx0)
-                        .child(q.question.clone()),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(px(20.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child(q.question.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("factory-question-{i}-options")))
+                                .role(gpui::Role::RadioGroup)
+                                .aria_label(q.question.clone())
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(rows),
+                        )
+                        .children(why)
+                        .children(other_box),
                 )
-                .children(recommended)
-                .child(div().flex().flex_wrap().gap_1().children(buttons))
-                .children(other_box)
         });
-        div().flex().flex_col().gap_1p5().children(cards)
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading)
+            .children(cards)
+            .into_any_element()
+    }
+
+    /// Option `option` (`j`) of open question `i`, as a choice the width of
+    /// its card whose text wraps: a dot (filled while `picked`), the text,
+    /// and a Recommended tag on the `recommended` one.
+    #[allow(clippy::too_many_arguments)]
+    fn render_question_option(
+        &self,
+        i: usize,
+        j: usize,
+        option: String,
+        picked: bool,
+        recommended: bool,
+        key: &RunPaneKey,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let dot = div()
+            .flex_none()
+            .mt(px(3.0))
+            .size(px(14.0))
+            .rounded_full()
+            .border_1()
+            .border_color(if picked { hx.accent } else { hx.border2 })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(picked, |d| d.child(div().size(px(6.0)).rounded_full().bg(hx.accent)));
+        let tag = recommended.then(|| {
+            div()
+                .flex_none()
+                .px_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(tint(hx.accent, 0.5))
+                .text_xs()
+                .text_color(hx.accent)
+                .child("Recommended")
+        });
+        let hover = hx.surface_hover;
+        let label = if recommended { format!("{option} (recommended)") } else { option.clone() };
+        div()
+            .id(gpui::SharedString::from(format!("factory-question-{i}-option-{j}")))
+            .role(gpui::Role::RadioButton)
+            .aria_label(label)
+            .aria_selected(picked)
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if picked { tint(hx.accent, 0.6) } else { hx.border })
+            .bg(if picked { tint(hx.accent, 0.1) } else { hx.bg0 })
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .child(dot)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(if picked { hx.tx0 } else { hx.tx1 })
+                    .child(option.clone()),
+            )
+            .children(tag)
+            .on_click(cx.listener({
+                let key = key.clone();
+                move |ws, _, window, cx| ws.pick_factory_answer(&key, i, &option, window, cx)
+            }))
     }
 
     /// Pick `option` as the answer to open question `index` of run pane
@@ -2203,6 +2397,17 @@ mod tests {
         assert!(keeps_wheel(-450.0, 20.0, 400.0));
         assert!(!keeps_wheel(30.0, 20.0, 400.0));
         assert!(keeps_wheel(30.0, -20.0, 400.0));
+    }
+
+    #[test]
+    fn the_footers_question_grows_with_the_window_within_its_bounds() {
+        let line = FOOTER_TEXT_LINE_H;
+        // A tall window: the most lines, not a fifth of it.
+        assert_eq!(footer_text_max_h(2000.0), FOOTER_TEXT_MAX_LINES as f32 * line);
+        // A middling one: a fifth of it.
+        assert_eq!(footer_text_max_h(800.0), 160.0);
+        // A short one: never under the fewest lines.
+        assert_eq!(footer_text_max_h(200.0), FOOTER_TEXT_MIN_LINES as f32 * line);
     }
 
     #[test]

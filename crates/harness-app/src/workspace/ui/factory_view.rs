@@ -682,11 +682,13 @@ impl RunPane {
         }
         if self.feedback.is_none() {
             let text = std::mem::take(&mut self.box_seeds.0);
-            self.feedback = Some(note_editor("What should change before you approve?", &text, window, cx));
+            let lines = (2, super::factory_record::NOTE_MAX_LINES);
+            self.feedback = Some(note_editor("What should change before you approve?", &text, lines, window, cx));
         }
         if self.answer.is_none() {
             let text = std::mem::take(&mut self.box_seeds.1);
-            self.answer = Some(note_editor("Your answer…", &text, window, cx));
+            let lines = super::factory_record::ANSWER_LINES;
+            self.answer = Some(note_editor("Your answer…", &text, lines, window, cx));
         }
     }
 
@@ -947,12 +949,12 @@ pub(super) fn fv_button(
 }
 
 /// A multi-line box for the view's feedback and answer, made the way the
-/// New Task dialog makes its brief but shorter (2 to
-/// [`super::factory_record::NOTE_MAX_LINES`] lines, then it scrolls), as it
-/// sits in the footer pinned under the record, starting with `text`.
-fn note_editor(placeholder: &str, text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+/// New Task dialog makes its brief but shorter (`lines`: from its first to
+/// its second, then it scrolls), as it sits in the footer pinned under the
+/// record, starting with `text`.
+fn note_editor(placeholder: &str, text: &str, lines: (u32, u32), window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
-        let mut e = Editor::auto_height(2, super::factory_record::NOTE_MAX_LINES as usize, window, cx);
+        let mut e = Editor::auto_height(lines.0 as usize, lines.1 as usize, window, cx);
         e.set_placeholder_text(placeholder, window, cx);
         if !text.is_empty() {
             e.set_text(text, window, cx);
@@ -967,11 +969,12 @@ impl ReviewView {
     }
 }
 
-/// An open question's single-line "Other…" box, starting with `text`.
+/// An open question's single-line box for an answer of one's own,
+/// starting with `text`.
 fn other_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
         let mut e = Editor::single_line(window, cx);
-        e.set_placeholder_text("Other…", window, cx);
+        e.set_placeholder_text("Or write your own answer…", window, cx);
         if !text.is_empty() {
             e.set_text(text, window, cx);
         }

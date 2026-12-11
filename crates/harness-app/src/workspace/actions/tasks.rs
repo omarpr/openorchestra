@@ -45,6 +45,7 @@ impl HarnessWorkspace {
         match menu {
             NewTaskMenu::Projects => self.data.repos.len(),
             NewTaskMenu::Workflow => self.factory.workflows.len(),
+            NewTaskMenu::Agent => self.new_task_primary_choices().len(),
             NewTaskMenu::ReviewAgent => self.new_task_review_choices().len(),
         }
     }
@@ -57,6 +58,10 @@ impl HarnessWorkspace {
         let at = match menu {
             NewTaskMenu::Projects => self.data.repos.iter().position(|r| self.new_task_repos.contains(&r.name)),
             NewTaskMenu::Workflow => self.factory.workflows.iter().position(|w| w.name == dialog.workflow),
+            NewTaskMenu::Agent => {
+                let agent = self.new_task_run_agent();
+                self.new_task_primary_choices().iter().position(|k| Some(k) == agent.as_ref())
+            }
             NewTaskMenu::ReviewAgent => self
                 .new_task_review_choices()
                 .iter()
@@ -66,10 +71,44 @@ impl HarnessWorkspace {
     }
 
     /// The Review agent dropdown's choices: who reviews, and its label.
+    /// Every agent turned on in Settings, custom ones too.
     pub(crate) fn new_task_review_choices(&self) -> Vec<(Option<String>, String)> {
-        use crate::workspace::factory::{agent_on_path, review_agent_options};
-        let installed: Vec<AgentKind> = AgentKind::known().into_iter().filter(agent_on_path).collect();
-        review_agent_options(&installed)
+        crate::workspace::factory::review_agent_options(&enabled_agents(&self.prefs))
+    }
+
+    /// Why the factory cannot run a stage on `kind`, shown beside it in the
+    /// Agent and Review agent dropdowns, which list it but do not pick it.
+    pub(crate) fn new_task_agent_unavailable(&self, kind: &AgentKind) -> Option<&'static str> {
+        use crate::workspace::factory::{agent_on_path, agent_unavailable};
+        agent_unavailable(kind, agent_on_path(kind), self.has_command_override(kind))
+    }
+
+    /// The Agent dropdown's choices: every agent turned on in Settings,
+    /// custom ones too. Those the factory cannot run are shown unavailable.
+    pub(crate) fn new_task_primary_choices(&self) -> Vec<AgentKind> {
+        crate::workspace::factory::primary_agent_options(&enabled_agents(&self.prefs))
+    }
+
+    /// The Agent dropdown's choices the factory can run a stage on.
+    pub(crate) fn new_task_runnable_agents(&self) -> Vec<AgentKind> {
+        self.new_task_primary_choices()
+            .into_iter()
+            .filter(|k| self.new_task_agent_unavailable(k).is_none())
+            .collect()
+    }
+
+    /// The agent the open dialog's factory run would run on: the chosen
+    /// workflow's own, else the Agent dropdown's pick, else the default
+    /// agent, as before the dropdown.
+    pub(crate) fn new_task_run_agent(&self) -> Option<AgentKind> {
+        let dialog = self.new_task.as_ref()?;
+        let fixed = self.new_task_workflow().and_then(crate::workspace::factory::fixed_task_agent);
+        crate::workspace::factory::new_task_run_agent(
+            fixed,
+            dialog.primary_agent.as_ref(),
+            &self.new_task_runnable_agents(),
+            default_enabled_agent(&self.prefs),
+        )
     }
 
     /// ↑/↓ in the open dropdown list: the highlight moves, wrapping round.
@@ -116,10 +155,25 @@ impl HarnessWorkspace {
                 self.pick_new_task_workflow(&name, cx);
                 true
             }
+            // An agent the factory cannot run is listed, not picked.
+            NewTaskMenu::Agent => {
+                let Some(kind) = self.new_task_primary_choices().into_iter().nth(index) else {
+                    return;
+                };
+                if self.new_task_agent_unavailable(&kind).is_some() {
+                    return;
+                }
+                self.pick_new_task_primary_agent(kind, cx);
+                true
+            }
             NewTaskMenu::ReviewAgent => {
                 let Some((choice, _)) = self.new_task_review_choices().into_iter().nth(index) else {
                     return;
                 };
+                let named = choice.as_deref().filter(|c| *c != "same").map(AgentKind::from);
+                if named.is_some_and(|k| self.new_task_agent_unavailable(&k).is_some()) {
+                    return;
+                }
                 self.pick_new_task_review_agent(choice, cx);
                 true
             }
@@ -289,6 +343,7 @@ impl HarnessWorkspace {
             factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
             review_agent: None,
+            primary_agent: None,
             step: Default::default(),
             brief_images: Vec::new(),
             brief_image_notes: Vec::new(),
@@ -375,8 +430,6 @@ impl HarnessWorkspace {
         ))
     }
 
-    /// Pick the workflow the dialog's factory run follows; its approval
-    /// ticks start over from that workflow's marks.
     /// Pick who reviews the dialog's factory run ([`review_agent_options`]).
     ///
     /// [`review_agent_options`]: crate::workspace::factory::review_agent_options
@@ -388,6 +441,18 @@ impl HarnessWorkspace {
         }
     }
 
+    /// Pick the agent the dialog's factory run's task runs on
+    /// ([`Self::new_task_primary_choices`]).
+    pub(crate) fn pick_new_task_primary_agent(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.primary_agent = Some(kind);
+            dialog.factory_refusal = None;
+            cx.notify();
+        }
+    }
+
+    /// Pick the workflow the dialog's factory run follows; its approval
+    /// ticks start over from that workflow's marks.
     pub(crate) fn pick_new_task_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
@@ -408,8 +473,8 @@ impl HarnessWorkspace {
         if self.new_task_workflow().and_then(crate::workspace::factory::fixed_task_agent).is_some() {
             return self.workflow_task_agent(workflow, None).err();
         }
-        let Some(kind) = default_enabled_agent(&self.prefs).filter(crate::workspace::factory::factory_supported) else {
-            return Some("Choose a workflow with its own agents or set a Factory-compatible default agent.".into());
+        let Some(kind) = self.new_task_run_agent().filter(crate::workspace::factory::factory_supported) else {
+            return Some("Choose a workflow with its own agents or an agent the Factory can run.".into());
         };
         let review = self.new_task.as_ref().and_then(|d| d.review_agent.clone());
         crate::workspace::factory::factory_start_refusal(
@@ -495,15 +560,22 @@ impl HarnessWorkspace {
             if self.factory.workflows.iter().any(|bp| crate::workspace::factory::fixed_task_agent(bp).is_some()) {
                 return None;
             }
-            let kind = default_enabled_agent(&self.prefs)?;
-            crate::workspace::factory::factory_next_refusal(
-                &self.factory.workflows,
-                &dialog.workflow,
-                &kind,
-                dialog.review_agent.as_deref(),
-                &crate::workspace::factory::agent_on_path,
-                &|k| self.has_command_override(k),
-            )
+            // The Agent dropdown on the next step can fix it too: Next stops
+            // only when no agent offered there would start the run.
+            let refusal = |kind: &AgentKind| {
+                crate::workspace::factory::factory_next_refusal(
+                    &self.factory.workflows,
+                    &dialog.workflow,
+                    kind,
+                    dialog.review_agent.as_deref(),
+                    &crate::workspace::factory::agent_on_path,
+                    &|k| self.has_command_override(k),
+                )
+            };
+            let kind = self.new_task_run_agent()?;
+            let said = refusal(&kind)?;
+            let fixable = self.new_task_runnable_agents().iter().any(|k| refusal(k).is_none());
+            (!fixable).then_some(said)
         });
         let Some(dialog) = self.new_task.as_mut() else {
             return;
@@ -538,6 +610,7 @@ impl HarnessWorkspace {
             .as_ref()
             .filter(|dialog| dialog.factory && offered)
             .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
+        let run_agent = self.new_task_run_agent();
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -623,7 +696,10 @@ impl HarnessWorkspace {
             return;
         }
         let blueprint = self.factory.workflows.iter().find(|bp| factory && bp.name == workflow);
-        let agent = blueprint.and_then(crate::workspace::factory::fixed_task_agent);
+        // A factory run's task runs on the agent its workflow step settled
+        // (the workflow's own, the pick or the default); a plain task on the
+        // default, as `create_named` picks it.
+        let agent = blueprint.and(run_agent);
         let task_id = self.create_named(&name, &brief, &images, branch.as_deref(), agent,
             blueprint.is_some_and(|bp| bp.question_stage.is_some()), window, cx);
         // Armed only now, after creation opened the task: a multi-project

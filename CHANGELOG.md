@@ -12,6 +12,14 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- New Task's factory step has an **Agent** dropdown next to **Review agent**: pick which agent does the work for this run. It starts on your default agent. A workflow whose stages all name their agent shows that agent, fixed. Both agent lists show every agent turned on in Settings, custom ones too. One the Factory can't run (a custom agent, one not installed, or one with a custom launch command) is greyed out with the reason, so it can't be picked and then refused at Create.
+
+### Changed
+
+- Factory questions are easier to answer. A stage's open questions get their own card at the top of its record: each is numbered, in larger text, with its options as full-width choices that wrap, the recommended one tagged, and why it is recommended. An agent's question in the footer has a header with Expand and Copy, grows up to a fifth of the window before it scrolls, and its answer box starts at three lines.
+
 ## 1.12.3 - 2026-12-10
 
 ### Changed

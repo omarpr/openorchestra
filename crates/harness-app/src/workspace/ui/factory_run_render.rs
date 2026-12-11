@@ -414,7 +414,8 @@ impl HarnessWorkspace {
         // The open stage's controls, while the run waits on it: pinned
         // under the record so they are on screen however long the review
         // and the attempts above them are.
-        let footer = self.render_factory_footer(pane, key, e, hx, cx);
+        let footer =
+            self.render_factory_footer(pane, key, e, f32::from(window.viewport_size().height), hx, cx);
         let has_footer = footer.is_some();
         let header = self.render_factory_header(pane, key, e, note, hx, cx);
         let mut top_items = div()

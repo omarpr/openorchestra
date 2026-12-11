@@ -507,6 +507,10 @@ struct NewTaskDialog {
     /// `None` the workflow's other agent, `same` the task's own, else an
     /// agent by name ([`factory::review_agent_options`]).
     review_agent: Option<String>,
+    /// The agent the factory run's task runs on, picked on the workflow
+    /// step; `None` the default agent, as a task otherwise gets. A workflow
+    /// whose stages all name their agent ignores it.
+    primary_agent: Option<AgentKind>,
     /// The screen shown: a factory run picks its workflow on a second one.
     step: factory::NewTaskStep,
     /// Images dropped or pasted into the Brief, saved with the task on
@@ -522,7 +526,8 @@ struct NewTaskDialog {
     _ticket_sub: gpui::Subscription,
     /// The Linear ticket picked, attached to the task on Create.
     picked: Option<linear::PickedTicket>,
-    /// The dropdown whose list is open (Projects, Workflow, Review agent).
+    /// The dropdown whose list is open (Projects, Workflow, Agent, Review
+    /// agent).
     menu: Option<NewTaskMenu>,
     /// Where the last press on a dropdown's box was: the open list's
     /// click-outside close skips it, so that press toggles the list instead.
@@ -536,6 +541,7 @@ struct NewTaskDialog {
 pub(crate) enum NewTaskMenu {
     Projects,
     Workflow,
+    Agent,
     ReviewAgent,
 }
 

@@ -1195,20 +1195,63 @@ pub(crate) fn factory_next_refusal(
 }
 
 /// New Task's choices for a run's review agent: the other agent (the
-/// workflow's own `other`), the task's own, then each of `installed` the
-/// factory can drive, as `(choice, label)`.
-pub(crate) fn review_agent_options(installed: &[AgentKind]) -> Vec<(Option<String>, String)> {
+/// workflow's own `other`), the task's own, then each of `enabled` (custom
+/// agents too), once, as `(choice, label)`. One the factory cannot run is
+/// listed all the same and shown unavailable ([`agent_unavailable`]).
+pub(crate) fn review_agent_options(enabled: &[AgentKind]) -> Vec<(Option<String>, String)> {
     let mut options = vec![
         (None, "Other agent".to_string()),
         (Some("same".to_string()), "Same as the task".to_string()),
     ];
-    options.extend(
-        installed
-            .iter()
-            .filter(|kind| factory_supported(kind))
-            .map(|kind| (Some(kind.as_str().to_string()), agent_display(kind))),
-    );
+    for kind in enabled {
+        let choice = (Some(kind.as_str().to_string()), agent_display(kind));
+        if !options.contains(&choice) {
+            options.push(choice);
+        }
+    }
     options
+}
+
+/// Why the factory cannot run a stage on `kind`, as New Task's agent lists
+/// say it beside the agent: one it does not drive (a custom agent, say), one
+/// not `installed`, or one with a custom launch command (`overridden`).
+/// `None` when it can. The same checks [`workflow_refusal`] makes.
+pub(crate) fn agent_unavailable(kind: &AgentKind, installed: bool, overridden: bool) -> Option<&'static str> {
+    if !factory_supported(kind) {
+        Some("the Factory can't run it yet")
+    } else if !installed {
+        Some("not installed")
+    } else if overridden {
+        Some("custom launch command")
+    } else {
+        None
+    }
+}
+
+/// New Task's choices for a factory run's agent (the task's own, which
+/// every stage without an agent of its own runs on): each of `enabled`
+/// (custom agents too), in order and once. One the factory cannot run is
+/// listed all the same and shown unavailable ([`agent_unavailable`]).
+pub(crate) fn primary_agent_options(enabled: &[AgentKind]) -> Vec<AgentKind> {
+    let mut options: Vec<AgentKind> = Vec::new();
+    for kind in enabled {
+        if !options.contains(kind) {
+            options.push(kind.clone());
+        }
+    }
+    options
+}
+
+/// The agent a factory run started from New Task runs on: the workflow's
+/// own (`fixed`, when every stage names one), else the agent picked
+/// (`picked`) while it is still one of `options`, else the default.
+pub(crate) fn new_task_run_agent(
+    fixed: Option<AgentKind>,
+    picked: Option<&AgentKind>,
+    options: &[AgentKind],
+    default: Option<AgentKind>,
+) -> Option<AgentKind> {
+    fixed.or_else(|| picked.filter(|p| options.contains(p)).cloned()).or(default)
 }
 
 /// The workflow New Task's picker starts on: the one last started while it
@@ -9861,27 +9904,61 @@ mod tests {
     }
 
     #[test]
-    fn review_agent_options_lead_with_other_and_same() {
-        let installed = [
-            AgentKind::ClaudeCode,
-            AgentKind::OpenCode,
-            AgentKind::Codex,
-            AgentKind::Grok,
-            AgentKind::Antigravity,
-        ];
+    fn review_agent_options_lead_with_other_and_same_then_every_enabled_agent() {
+        let mine = AgentKind::Other("my-agent".into());
+        let enabled = [AgentKind::ClaudeCode, AgentKind::OpenCode, mine.clone(), AgentKind::ClaudeCode];
         assert_eq!(
-            review_agent_options(&installed),
+            review_agent_options(&enabled),
             vec![
                 (None, "Other agent".to_string()),
                 (Some("same".to_string()), "Same as the task".to_string()),
                 (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
-                (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
-                (Some("antigravity".to_string()), agent_display(&AgentKind::Antigravity)),
+                (Some("opencode".to_string()), agent_display(&AgentKind::OpenCode)),
+                (Some("my-agent".to_string()), agent_display(&mine)),
             ]
         );
-        // Not installed: not listed.
+        // Turned off in Settings (not in `enabled`): not listed.
         let options = review_agent_options(&[AgentKind::ClaudeCode]);
-        assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some("antigravity")));
+        assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some("pi")));
+    }
+
+    #[test]
+    fn primary_agent_options_list_every_enabled_agent_once_in_order() {
+        let mine = AgentKind::Other("my-agent".into());
+        let enabled = [AgentKind::Codex, AgentKind::OpenCode, mine.clone(), AgentKind::Codex];
+        assert_eq!(primary_agent_options(&enabled), vec![AgentKind::Codex, AgentKind::OpenCode, mine]);
+    }
+
+    #[test]
+    fn an_agent_the_factory_cannot_run_says_why() {
+        assert_eq!(agent_unavailable(&AgentKind::ClaudeCode, true, false), None);
+        assert_eq!(
+            agent_unavailable(&AgentKind::Other("my-agent".into()), true, false),
+            Some("the Factory can't run it yet")
+        );
+        assert_eq!(agent_unavailable(&AgentKind::OpenCode, true, false), Some("the Factory can't run it yet"));
+        assert_eq!(agent_unavailable(&AgentKind::Pi, false, false), Some("not installed"));
+        assert_eq!(agent_unavailable(&AgentKind::Pi, true, true), Some("custom launch command"));
+    }
+
+    #[test]
+    fn the_run_agent_is_the_workflows_then_the_pick_then_the_default() {
+        let options = [AgentKind::ClaudeCode, AgentKind::Codex];
+        let default = Some(AgentKind::ClaudeCode);
+        // Nothing picked: the default, as before.
+        assert_eq!(new_task_run_agent(None, None, &options, default.clone()), default);
+        // A pick wins over the default.
+        assert_eq!(
+            new_task_run_agent(None, Some(&AgentKind::Codex), &options, default.clone()),
+            Some(AgentKind::Codex)
+        );
+        // A pick no longer offered falls back to the default.
+        assert_eq!(new_task_run_agent(None, Some(&AgentKind::Grok), &options, default.clone()), default);
+        // The workflow's own agent wins over both.
+        assert_eq!(
+            new_task_run_agent(Some(AgentKind::Antigravity), Some(&AgentKind::Codex), &options, default),
+            Some(AgentKind::Antigravity)
+        );
     }
 
     #[test]
