@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.13.0 - 2026-12-11
+
 ### Added
 
 - New Task's factory step has an **Agent** dropdown next to **Review agent**: pick which agent does the work for this run. It starts on your default agent. A workflow whose stages all name their agent shows that agent, fixed. Both agent lists show every agent turned on in Settings, custom ones too. One the Factory can't run (a custom agent, one not installed or one with a custom launch command) is greyed out with the reason, so it can't be picked and then refused at Create.
