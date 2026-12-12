@@ -453,7 +453,10 @@ be used after it ended:
   renews nothing, and the wrapped HTTP client refuses every request just
   before it would go out, with a bearer or without. A comment queued behind
   a slow request stays unsent, so it's resent under a new sign-in or named
-  as lost.
+  as lost. Sign out marks the app signed out at once, before the entry is
+  removed, so such a comment is never resent while the removal runs. A call
+  the gate stopped because the saved sign-in went is a sign-out, not "try
+  again".
 - **A refused session the Keychain kept is never used again.** A new
   connection's read, and the provider's reads before each call and renewal,
   treat it as no sign-in. Its cleanup names that session, so the removal is

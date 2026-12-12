@@ -108,7 +108,14 @@ fn sign_in_failure(server: &ContextServer, tokens: &LinearTokens, mark: Mark) ->
         let ended = SignOut { reason: ENDED_HERE.to_string(), epoch: tokens.epoch(), rejected: None, unsent: true };
         return Some(LinearError::SignedOut(ended));
     }
-    let failure = tokens.failure_since(mark, server.auth_challenge().as_ref())?;
+    let Some(failure) = tokens.failure_since(mark, server.auth_challenge().as_ref()) else {
+        // The saved sign-in went (or is one Linear refused): the provider
+        // sent nothing more, so no 401 says so.
+        return tokens.retired().then(|| {
+            let gone = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.to_string(), epoch: tokens.epoch(), rejected: None, unsent: true };
+            LinearError::SignedOut(gone)
+        });
+    };
     Some(match failure {
         Failure::SignedOut { reason, rejected } => {
             log::warn!("signed out of Linear: {reason}");
@@ -752,6 +759,16 @@ impl LinearState {
         self.tokens = None;
     }
 
+    /// **Sign out** began: no refresh begun before it is saved after it, no
+    /// call reuses the old connection, and a comment the old sign-in
+    /// stopped meanwhile is not sent again ([`comment_fate`]) while the
+    /// entry is still being removed.
+    fn begin_sign_out(&mut self) {
+        self.epoch.end();
+        self.drop_sign_in();
+        self.signed_in = Some(false);
+    }
+
     /// A sign-in failure ended the current sign-in: its connection and
     /// provider go, and the picker's rows and note with them (the warning
     /// line says it once the cleanup records why, never when the user
@@ -1176,10 +1193,7 @@ impl super::HarnessWorkspace {
     /// nowhere, in this instance or another. An entry that can't be read is
     /// never deleted.
     pub(crate) fn linear_sign_out(&mut self, cx: &mut gpui::Context<Self>) {
-        // No refresh begun before this is saved after it, and no call reuses
-        // the old connection.
-        self.linear.epoch.end();
-        self.linear.drop_sign_in();
+        self.linear.begin_sign_out();
         let data_dir = self.data_dir.clone();
         cx.spawn(async move |ws, cx| {
             // The entry and the record change together, under the lock, so
@@ -2392,6 +2406,18 @@ mod tests {
         // Any other failure says itself.
         assert_eq!(linear.failed(LinearError::Call("Couldn't reach Linear (offline). Try again.".into())), None);
         assert_eq!(linear.note.as_deref(), Some("Couldn't reach Linear (offline). Try again."));
+    }
+
+    #[test]
+    fn a_comment_stopped_while_signing_out_is_not_sent_again() {
+        let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
+        let stopped_at = linear.epoch.current();
+        linear.begin_sign_out();
+        assert!(!linear.epoch.is_current(stopped_at));
+        // A comment the old sign-in's gate stopped (never sent): lost, not
+        // resent while the entry is still being removed.
+        let comment = stopped("MIN-5", false);
+        assert_eq!(comment_fate(linear.cleanups > 0, linear.signed_in == Some(true), &comment), Fate::Lost);
     }
 
     #[test]
