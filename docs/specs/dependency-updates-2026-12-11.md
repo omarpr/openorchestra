@@ -348,8 +348,8 @@ The first review found races the in-process epoch couldn't cover. The fixes:
   rejection (compare and delete), saving a renewal (compare and save) and
   the launch or New Task check (entry read and record write). Each holder
   opens the file itself, so tasks of one process exclude each other too.
-  Builds from before it don't take it. The lock is never held across a call
-  to Linear or the browser.
+  Builds from before it don't take it. This lock is never held across a call
+  to Linear or the browser; the renewal lock below is.
 - **A renewal is saved only over the sign-in it renewed.** Anything else
   saved there (another instance's renewal or sign-in) is taken instead; no
   entry means signed out elsewhere, so nothing is saved and the provider is
@@ -378,6 +378,53 @@ The first review found races the in-process epoch couldn't cover. The fixes:
 Limits: the check before a call can't be atomic with Linear's answer, and a
 401 is tied to its bearer, not to its call, so two calls on one connection
 can still see each other's 401.
+
+#### Second code review fixes
+
+The second review found five more races. The fixes reverse two things the
+first round said:
+
+- **Renewals take a lock across instances.** `~/.openorchestra/linear-renew.lock`
+  is held from the renewal's read of the saved sign-in through saving what
+  Linear issued, so two instances never send Linear the same refresh token.
+  The second waits, then takes the first's renewal. This lock *is* held
+  across the token request, which is bounded at 12 seconds (under the
+  20-second lock wait). It is always taken before the credential lock, never
+  after. Sign-in, Sign out and the cleanup don't take it, so they never wait
+  on Linear: a sign-out or new sign-in during a renewal still wins, as the
+  renewal's compare-and-save then finds another entry or none. Failing to
+  get it is "try again", never a sign-out. Limit: a renewal that times out
+  after Linear rotated the token loses it, as before.
+- **A session is identified by all its credentials.** `SessionKey` is a
+  SHA-256 digest of the client registration, access token and refresh
+  token, so a new bearer with the same refresh token is another session for
+  adoption, compare-and-save and compare-and-delete.
+- **A comment is sent again only if Linear provably didn't take it.** Zed's
+  client fails every call waiting on the connection when one request gets a
+  final 401, so a call's own error doesn't say whether Linear took it. The
+  wrapped HTTP client now also records, for each watched tool call (matched
+  by its `params` as sent), the last status of each JSON-RPC request that
+  carried it. Only a call no request carried (never sent), or whose every
+  request got a 401, is resent. Any other is never resent and is named
+  ("MIN-5 may not have got its comment."). This reverses the first round's
+  "a 401 is tied to its bearer, not its call" for comments: delivery is now
+  per call. Whether the sign-in ended is still decided per connection.
+- **A sign-in ending from a replaced search or pick is still handled.** The
+  picker drops a stale answer, but not a `SignedOut` in it.
+- **A refused session the Keychain wouldn't delete stays ended.** The
+  cleanup reports the failed removal. The record keeps the refused session's
+  digest (never a token) in its ending, so the standing check doesn't take
+  that entry for a sign-in. It tries the removal again. Any other entry (a
+  new sign-in, from any build) clears the ending.
+- **One ending is recorded and toasted once.** An ending already recorded
+  for the same sign-in (by another instance, or by the standing check)
+  keeps its reason and time; the toast isn't raised again, and a lost
+  comment is said on its own.
+- OAuth error codes are shown only from the RFC 6749 and 6750 list.
+
+Not covered by these tests: the comment and renewal tests drive the wrapped
+HTTP client and the provider with fakes, not Zed's real `HttpTransport` and
+client, as harness-app has no gpui test support.
 
 ### 2. Zed v1.32.0 (harness-app)
 
@@ -460,6 +507,9 @@ Assumptions:
   Keychain.** It's the only way to tell "was signed in" from "never
   signed in" after a restart or when another instance or an older build
   deleted the entry. A separate file keeps older builds from dropping it.
+  It holds no token. After an ending it keeps a SHA-256 digest of the
+  session Linear refused, so that entry isn't taken for a sign-in while
+  it is still saved.
 - **A2 (assumption): where the warning shows.** A one-time toast per
   ending, a persistent line with a Sign in button in New Task's Ticket
   section, and the reason in Settings → Factory. No system notification

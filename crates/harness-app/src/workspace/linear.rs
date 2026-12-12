@@ -17,8 +17,8 @@ use linear::{Ticket, Tool};
 use serde_json::Value;
 
 use super::linear_auth::{
-    self, AfterRejection, CredentialLock, Failure, LinearTokens, Mark, Saved, SavedCheck, SavedRead, SessionKey,
-    SessionStore, Vault, Watched,
+    self, AfterRejection, CredentialLock, Deliveries, Delivery, Failure, LinearTokens, Mark, RenewGuard, Saved,
+    SavedCheck, SavedRead, SessionKey, SessionStore, Vault, Watched,
 };
 
 /// The credential entry holding the app's Linear sign-in (an
@@ -52,13 +52,16 @@ const LIST_LIMIT: u32 = 50;
 const LABEL_LIMIT: u32 = 250;
 
 /// Linear ended the sign-in (or it is gone): why, which sign-in
-/// ([`SignInEpoch`]) the call was made under, and the saved session Linear
-/// refused, if any (only that one is deleted).
+/// ([`SignInEpoch`]) the call was made under, the saved session Linear
+/// refused, if any (only that one is deleted), and whether the call
+/// provably didn't reach Linear (`unsent`: never sent, or refused with a
+/// 401), so it can be sent again without doubling it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SignOut {
     pub(crate) reason: String,
     pub(crate) epoch: u64,
     pub(crate) rejected: Option<SessionKey>,
+    pub(crate) unsent: bool,
 }
 
 /// Why a call to Linear did not work.
@@ -103,7 +106,7 @@ fn sign_in_failure(server: &ContextServer, tokens: &LinearTokens, mark: Mark) ->
     Some(match failure {
         Failure::SignedOut { reason, rejected } => {
             log::warn!("signed out of Linear: {reason}");
-            LinearError::SignedOut(SignOut { reason, epoch: tokens.epoch(), rejected })
+            LinearError::SignedOut(SignOut { reason, epoch: tokens.epoch(), rejected, unsent: true })
         }
         Failure::Call(why) => LinearError::Call(why),
     })
@@ -198,26 +201,39 @@ impl LinearConn {
 struct McpCaller {
     server: Arc<ContextServer>,
     tokens: Arc<LinearTokens>,
+    /// What Linear answered the requests carrying each call.
+    deliveries: Arc<Deliveries>,
 }
 
 impl ToolCaller for McpCaller {
     fn call(&self, name: &str, args: Value) -> BoxFuture<'static, Result<CallResult, LinearError>> {
         let server = self.server.clone();
         let tokens = self.tokens.clone();
+        let deliveries = self.deliveries.clone();
         let params = CallToolParams { name: name.to_string(), arguments: Some(args), meta: None };
         Box::pin(async move {
             let client = server
                 .client()
                 .ok_or_else(|| LinearError::Call("The connection to Linear closed. Try again.".to_string()))?;
             let mark = tokens.mark();
-            match client.request::<requests::CallTool>(params).await {
+            let watch = deliveries.watch(serde_json::to_value(&params).unwrap_or_default());
+            let result = client.request::<requests::CallTool>(params).await;
+            let delivery = deliveries.finish(watch);
+            match result {
                 Ok(response) => Ok(CallResult {
                     text: response.text_contents(),
                     structured: response.structured_content,
                     is_error: response.is_error.unwrap_or(false),
                 }),
-                Err(e) => Err(sign_in_failure(&server, &tokens, mark)
-                    .unwrap_or_else(|| LinearError::Call(format!("Couldn't reach Linear ({e:#}). Try again.")))),
+                Err(e) => Err(match sign_in_failure(&server, &tokens, mark) {
+                    // Zed fails every call waiting on the connection when
+                    // one gets a final 401: this one may have reached Linear.
+                    Some(LinearError::SignedOut(out)) => {
+                        LinearError::SignedOut(SignOut { unsent: delivery != Delivery::Unsure, ..out })
+                    }
+                    Some(other) => other,
+                    None => LinearError::Call(format!("Couldn't reach Linear ({e:#}). Try again.")),
+                }),
             }
         })
     }
@@ -236,7 +252,12 @@ impl ToolCaller for Guarded {
         let (inner, tokens, name) = (self.inner.clone(), self.tokens.clone(), name.to_string());
         Box::pin(async move {
             if tokens.check_saved().await == SavedCheck::Gone {
-                let gone = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.to_string(), epoch: tokens.epoch(), rejected: None };
+                let gone = SignOut {
+                    reason: linear_auth::REMOVED_ELSEWHERE.to_string(),
+                    epoch: tokens.epoch(),
+                    rejected: None,
+                    unsent: true,
+                };
                 return Err(LinearError::SignedOut(gone));
             }
             inner.call(&name, args).await
@@ -327,6 +348,9 @@ enum StoreOp {
 /// token provider, which runs anywhere.
 struct KeychainStore {
     ops: futures::channel::mpsc::UnboundedSender<StoreOp>,
+    /// For the renewal lock ([`linear_auth::renew_lock_path`]).
+    data_dir: PathBuf,
+    executor: gpui::BackgroundExecutor,
 }
 
 impl KeychainStore {
@@ -334,6 +358,8 @@ impl KeychainStore {
     /// only while that sign-in is current, under the lock in `data_dir`.
     fn new(epoch: SignInEpoch, connected: u64, data_dir: PathBuf, cx: &mut AsyncApp) -> Self {
         let (ops, mut rx) = futures::channel::mpsc::unbounded::<StoreOp>();
+        let executor = cx.background_executor().clone();
+        let lock_dir = data_dir.clone();
         cx.spawn(async move |cx| {
             while let Some(op) = rx.next().await {
                 match op {
@@ -353,11 +379,21 @@ impl KeychainStore {
             }
         })
         .detach();
-        KeychainStore { ops }
+        KeychainStore { ops, data_dir: lock_dir, executor }
     }
 }
 
 impl SessionStore for KeychainStore {
+    fn renewing(&self) -> BoxFuture<'static, Result<RenewGuard, String>> {
+        let path = linear_auth::renew_lock_path(&self.data_dir);
+        let executor = self.executor.clone();
+        async move {
+            let lock = CredentialLock::take(&path, |wait| executor.timer(wait)).await?;
+            Ok(Box::new(lock) as RenewGuard)
+        }
+        .boxed()
+    }
+
     fn load(&self) -> BoxFuture<'static, Result<Option<OAuthSession>, String>> {
         let (reply, answer) = futures::channel::oneshot::channel();
         let sent = self.ops.unbounded_send(StoreOp::Load(reply));
@@ -395,7 +431,12 @@ pub(crate) async fn connect(
 ) -> (Option<Arc<LinearTokens>>, Result<LinearConn, LinearError>) {
     let connected = epoch.current();
     let http = crate::linear_http::linear_http_client();
-    let gone = || SignOut { reason: linear_auth::REMOVED_ELSEWHERE.to_string(), epoch: connected, rejected: None };
+    let gone = || SignOut {
+        reason: linear_auth::REMOVED_ELSEWHERE.to_string(),
+        epoch: connected,
+        rejected: None,
+        unsent: true,
+    };
     let tokens = match tokens.filter(|t| t.epoch() == connected) {
         // Its token may still be good: checked before it is sent again.
         Some(tokens) => {
@@ -407,7 +448,9 @@ pub(crate) async fn connect(
         None => match load_session(cx).await {
             Ok(Some(session)) => {
                 let store = Arc::new(KeychainStore::new(epoch.clone(), connected, data_dir, cx));
-                Arc::new(LinearTokens::new(session, http.clone(), store, connected))
+                let executor = cx.background_executor().clone();
+                let sleep: linear_auth::Sleep = Arc::new(move |wait| executor.timer(wait).boxed());
+                Arc::new(LinearTokens::new(session, http.clone(), store, connected, sleep))
             }
             Ok(None) => return (None, Err(LinearError::SignedOut(gone()))),
             Err(e) => {
@@ -415,8 +458,10 @@ pub(crate) async fn connect(
             }
         },
     };
-    // The transport's requests tell the provider which token each 401 refused.
-    let watched: Arc<dyn http_client::HttpClient> = Arc::new(Watched::new(http, tokens.clone()));
+    // The transport's requests tell the provider which token each 401
+    // refused, and each call whether Linear took it.
+    let deliveries = Arc::new(Deliveries::default());
+    let watched: Arc<dyn http_client::HttpClient> = Arc::new(Watched::new(http, tokens.clone(), deliveries.clone()));
     let transport = HttpTransport::new_with_token_provider(
         watched,
         linear::SERVER.to_string(),
@@ -445,7 +490,7 @@ pub(crate) async fn connect(
     });
     let result = listed.map(|listed| {
         let tools = listed.tools.into_iter().map(|t| t.name).collect();
-        let mcp = Arc::new(McpCaller { server, tokens: tokens.clone() });
+        let mcp = Arc::new(McpCaller { server, tokens: tokens.clone(), deliveries });
         LinearConn::new(Arc::new(Guarded { inner: mcp, tokens: tokens.clone() }), tools)
     });
     (Some(tokens), result)
@@ -897,7 +942,18 @@ impl super::HarnessWorkspace {
                 Ok(locked) => locked,
                 Err(e) => return log::warn!("didn't check the Linear sign-in ({e})"),
             };
-            let saved = load_session(cx).await;
+            let mut saved = load_session(cx).await;
+            // The session Linear refused, which the Keychain didn't let go:
+            // removed now if it can be, else the sign-in stays ended.
+            let record = linear_auth::read_record(&linear_auth::record_path(&data_dir));
+            if let Ok(Some(session)) = &saved
+                && linear_auth::still_refused(&record, &SessionKey::of(session))
+            {
+                match delete_session(cx).await {
+                    Ok(()) => saved = load_session(cx).await,
+                    Err(e) => log::warn!("still couldn't forget the refused Linear sign-in: {e:#}"),
+                }
+            }
             ws.update(cx, |ws, cx| {
                 // Signed in or out since: this read is stale.
                 if !ws.linear.epoch.is_current(checked) || ws.linear.signing_in {
@@ -1097,6 +1153,12 @@ impl super::HarnessWorkspace {
             };
             ws.update(cx, |ws, cx| {
                 if ws.linear.seq != seq {
+                    // A newer search or pick owns the picker, but a sign-in
+                    // Linear ended is said all the same.
+                    if let Some(out) = stale_sign_out(found) {
+                        ws.linear_signed_out(out, None, cx);
+                        cx.notify();
+                    }
                     return;
                 }
                 ws.linear.loading = false;
@@ -1263,6 +1325,10 @@ impl super::HarnessWorkspace {
             };
             ws.update_in(cx, |ws, window, cx| {
                 if ws.linear.seq != seq {
+                    if let Some(out) = stale_sign_out(found) {
+                        ws.linear_signed_out(out, None, cx);
+                        cx.notify();
+                    }
                     return;
                 }
                 ws.linear.loading = false;
@@ -1380,14 +1446,16 @@ impl super::HarnessWorkspace {
                 }
             };
             // One connect for every comment of this flush.
-            self.linear_post_comment(Resend { ticket, body, resent: false }, cx);
+            self.linear_post_comment(Resend { ticket, body, resent: false, unsure: false }, cx);
         }
     }
 
     /// Post `comment`. A sign-in failure is said
     /// ([`Self::linear_signed_out`]); when the sign-in turns out to be fine
-    /// after all, the comment is sent once more: Linear refused it with a
-    /// 401, so it wasn't delivered. Any other failure is never sent again.
+    /// after all, the comment is sent once more, but only if it provably
+    /// didn't reach Linear (never sent, or refused with a 401). One Linear
+    /// may have taken is never sent again, and is named. Nor is one any
+    /// other failure stopped.
     fn linear_post_comment(&mut self, comment: Resend, cx: &mut gpui::Context<Self>) {
         let conn = self.linear_conn(cx);
         cx.spawn(async move |ws, cx| {
@@ -1398,7 +1466,10 @@ impl super::HarnessWorkspace {
             ws.update(cx, |ws, cx| {
                 match posted {
                     Ok(()) => {}
-                    Err(LinearError::SignedOut(out)) => ws.linear_signed_out(out, Some(comment), cx),
+                    Err(LinearError::SignedOut(out)) => {
+                        let comment = if out.unsent { comment } else { comment.unsure() };
+                        ws.linear_signed_out(out, Some(comment), cx)
+                    }
                     Err(e) => {
                         ws.linear.conn = None;
                         ws.set_error_note(format!("Couldn't comment on {} in Linear ({e}).", comment.ticket.identifier));
@@ -1418,7 +1489,7 @@ impl super::HarnessWorkspace {
         for comment in post {
             self.linear_post_comment(comment, cx);
         }
-        lost_line(&lost)
+        lost
     }
 
     /// A call came back [`LinearError::SignedOut`]: Linear ended the
@@ -1434,12 +1505,12 @@ impl super::HarnessWorkspace {
             let Some(comment) = comment else {
                 return;
             };
-            match comment_fate(self.linear.cleanups > 0, self.linear.signed_in == Some(true), comment.resent) {
+            match comment_fate(self.linear.cleanups > 0, self.linear.signed_in == Some(true), &comment) {
                 Fate::Hold => self.linear.held.push(comment),
                 Fate::Post => self.linear_post_comment(comment.again(), cx),
                 Fate::Lost => {
-                    let lost = lost_line(&[comment.ticket.identifier]).unwrap_or_default();
-                    self.set_error_note(format!("Not signed in to Linear: {lost}"));
+                    let (_, lost) = settle_comments(vec![comment], false);
+                    self.set_error_note(format!("Not signed in to Linear: {}", lost.unwrap_or_default()));
                 }
             }
             return;
@@ -1503,7 +1574,15 @@ impl super::HarnessWorkspace {
                     }
                     Ok(AfterRejection::Delete | AfterRejection::AlreadyGone) => {
                         let lost = ws.linear_settle_comments(held, false, cx);
-                        ws.linear_ended(&out.reason, lost.as_deref());
+                        ws.linear_ended(&out.reason, out.rejected.as_ref(), lost.as_deref());
+                    }
+                    // Still saved: recorded with its digest, so the warning
+                    // stays while it is there (the standing check tries to
+                    // remove it again).
+                    Ok(AfterRejection::NotRemoved(e)) => {
+                        log::warn!("the refused Linear sign-in is still in the Keychain ({e})");
+                        let lost = ws.linear_settle_comments(held, false, cx);
+                        ws.linear_ended(&out.reason, out.rejected.as_ref(), lost.as_deref());
                     }
                     // The other instance held the lock too long: nothing was
                     // deleted or recorded, but this app stops using it.
@@ -1511,7 +1590,12 @@ impl super::HarnessWorkspace {
                         log::warn!("didn't finish signing out of Linear ({busy})");
                         let lost = ws.linear_settle_comments(held, false, cx);
                         let at = linear_auth::now_rfc3339();
-                        ws.linear.ended = Some(linear_auth::Ended { reason: out.reason.clone(), at, announced: true });
+                        ws.linear.ended = Some(linear_auth::Ended {
+                            reason: out.reason.clone(),
+                            at,
+                            announced: true,
+                            refused: None,
+                        });
                         ws.set_error_note(linear_auth::ended_toast(&out.reason, lost.as_deref()));
                     }
                 }
@@ -1523,37 +1607,56 @@ impl super::HarnessWorkspace {
         .detach();
     }
 
-    /// The sign-in ended: recorded with why (the caller holds the lock), and
-    /// said once. Nothing to say when the user had signed out on purpose
-    /// (or never signed in), beyond what it cost (`also`).
-    fn linear_ended(&mut self, reason: &str, also: Option<&str>) {
+    /// The sign-in ended (`refused`, the session Linear refused): recorded
+    /// with why (the caller holds the lock), and said once
+    /// ([`linear_auth::record_ending`]): an ending already recorded keeps
+    /// its reason and time. Nothing to say when the user had signed out on
+    /// purpose (or never signed in), beyond what it cost (`also`).
+    fn linear_ended(&mut self, reason: &str, refused: Option<&SessionKey>, also: Option<&str>) {
         let path = linear_auth::record_path(&self.data_dir);
-        let mut record = linear_auth::read_record(&path);
-        if !record.signed_in {
-            if let Some(also) = also {
-                self.set_error_note(format!("Not signed in to Linear: {also}"));
-            }
-            return;
+        let record = linear_auth::read_record(&path);
+        let (write, ended, toast) = linear_auth::record_ending(&record, reason, &linear_auth::now_rfc3339(), refused);
+        if let Some(record) = write {
+            linear_auth::write_record(&path, &record);
         }
-        let ended = linear_auth::Ended { reason: reason.to_string(), at: linear_auth::now_rfc3339(), announced: true };
-        record.ended = Some(ended.clone());
-        linear_auth::write_record(&path, &record);
-        self.linear.ended = Some(ended);
-        self.set_error_note(linear_auth::ended_toast(reason, also));
+        match ended {
+            Some(ended) if toast => {
+                self.set_error_note(linear_auth::ended_toast(&ended.reason, also));
+                self.linear.ended = Some(ended);
+            }
+            Some(ended) => {
+                // Said already: only what it cost now.
+                if let Some(also) = also {
+                    self.set_error_note(format!("Not signed in to Linear: {also}"));
+                }
+                self.linear.ended = Some(ended);
+            }
+            None => {
+                if let Some(also) = also {
+                    self.set_error_note(format!("Not signed in to Linear: {also}"));
+                }
+            }
+        }
     }
 }
 
-/// A comment a sign-in failure stopped before Linear took it.
+/// A comment a sign-in failure stopped.
 pub(crate) struct Resend {
     ticket: worktrees::LinearTicketRef,
     body: String,
     /// Sent once more already: never again.
     resent: bool,
+    /// Linear may have taken it: never sent again, so never doubled.
+    unsure: bool,
 }
 
 impl Resend {
     fn again(self) -> Self {
         Resend { resent: true, ..self }
+    }
+
+    fn unsure(self) -> Self {
+        Resend { unsure: true, ..self }
     }
 }
 
@@ -1567,10 +1670,11 @@ pub(crate) enum Fate {
     Lost,
 }
 
-/// A stopped comment's fate, given whether a cleanup is `pending`, whether
-/// the app is `signed_in` and whether it was `resent` already.
-pub(crate) fn comment_fate(pending: bool, signed_in: bool, resent: bool) -> Fate {
-    match (pending, signed_in && !resent) {
+/// A stopped comment's fate, given whether a cleanup is `pending` and
+/// whether the app is `signed_in`: sent once more only if it was neither
+/// `resent` already nor possibly taken by Linear (`unsure`).
+pub(crate) fn comment_fate(pending: bool, signed_in: bool, comment: &Resend) -> Fate {
+    match (pending, signed_in && !comment.resent && !comment.unsure) {
         (true, _) => Fate::Hold,
         (false, true) => Fate::Post,
         (false, false) => Fate::Lost,
@@ -1578,17 +1682,20 @@ pub(crate) fn comment_fate(pending: bool, signed_in: bool, resent: bool) -> Fate
 }
 
 /// The held comments once a cleanup ended: those to send once more (when
-/// `signed_in`), and the tickets of those lost.
-fn settle_comments(held: Vec<Resend>, signed_in: bool) -> (Vec<Resend>, Vec<String>) {
+/// `signed_in`), and the line naming the rest (lost, or maybe not posted).
+fn settle_comments(held: Vec<Resend>, signed_in: bool) -> (Vec<Resend>, Option<String>) {
     let mut post = Vec::new();
     let mut lost = Vec::new();
+    let mut unsure = Vec::new();
     for comment in held {
-        match comment_fate(false, signed_in, comment.resent) {
+        match comment_fate(false, signed_in, &comment) {
             Fate::Post => post.push(comment.again()),
+            _ if comment.unsure => unsure.push(comment.ticket.identifier),
             _ => lost.push(comment.ticket.identifier),
         }
     }
-    (post, lost)
+    let lines: Vec<String> = [lost_line(&lost), unsure_line(&unsure)].into_iter().flatten().collect();
+    (post, (!lines.is_empty()).then(|| lines.join(" ")))
 }
 
 /// `MIN-5 didn't get its comment.`, or for several `MIN-5, MIN-6 and MIN-7
@@ -1598,6 +1705,25 @@ fn lost_line(tickets: &[String]) -> Option<String> {
         [] => None,
         [one] => Some(format!("{one} didn't get its comment.")),
         [rest @ .., last] => Some(format!("{} and {last} didn't get their comments.", rest.join(", "))),
+    }
+}
+
+/// `MIN-5 may not have got its comment.`, or for several `MIN-5 and MIN-6
+/// may not have got their comments.`
+fn unsure_line(tickets: &[String]) -> Option<String> {
+    match tickets {
+        [] => None,
+        [one] => Some(format!("{one} may not have got its comment.")),
+        [rest @ .., last] => Some(format!("{} and {last} may not have got their comments.", rest.join(", "))),
+    }
+}
+
+/// The answer to a search or pick a newer one replaced: dropped, except a
+/// sign-in Linear ended, which is said all the same.
+pub(crate) fn stale_sign_out<T>(found: Result<T, LinearError>) -> Option<SignOut> {
+    match found {
+        Err(LinearError::SignedOut(out)) => Some(out),
+        _ => None,
     }
 }
 
@@ -1956,7 +2082,7 @@ mod tests {
         assert!(matches!(classify(Some(&challenge(None)), Some(&offline), None), Some(Failure::Call(_))));
         assert_eq!(classify(None, Some(&refused), None), None);
         // And a call that comes back signed out says so.
-        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None };
+        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None, unsent: true };
         let (conn, _) = conn(vec![("list_issues", Err(LinearError::SignedOut(out.clone())))], &ALL);
         assert_eq!(futures::executor::block_on(conn.tickets(None, Some("x"))), Err(LinearError::SignedOut(out.clone())));
         assert_eq!(
@@ -1969,6 +2095,9 @@ mod tests {
     struct MemoryStore(Mutex<SavedRead>);
 
     impl SessionStore for MemoryStore {
+        fn renewing(&self) -> BoxFuture<'static, Result<RenewGuard, String>> {
+            Box::pin(async { Ok(Box::new(()) as RenewGuard) })
+        }
         fn load(&self) -> BoxFuture<'static, SavedRead> {
             let saved = self.0.lock().unwrap().clone();
             Box::pin(async move { saved })
@@ -1995,6 +2124,7 @@ mod tests {
             Arc::new(http_client::BlockedHttpClient::new()),
             store.clone(),
             3,
+            Arc::new(|_| futures::future::pending().boxed()),
         ));
         let list = json!({"issues": []});
         let fake = Arc::new(FakeCaller { answers: vec![("list_issues", text(list))], calls: Mutex::new(Vec::new()) });
@@ -2007,7 +2137,7 @@ mod tests {
         // The other instance signs out; the access token is still good.
         *store.0.lock().unwrap() = Ok(None);
         let gone = futures::executor::block_on(guarded.tickets(None, Some("x")));
-        let out = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.into(), epoch: 3, rejected: None };
+        let out = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.into(), epoch: 3, rejected: None, unsent: true };
         assert_eq!(gone, Err(LinearError::SignedOut(out)));
         assert_eq!(fake.calls.lock().unwrap().len(), 1, "nothing sent");
         // Nor by another call sharing the provider.
@@ -2021,28 +2151,28 @@ mod tests {
             identifier: identifier.into(),
             url: String::new(),
         };
-        Resend { ticket, body: "Run started.".into(), resent }
+        Resend { ticket, body: "Run started.".into(), resent, unsure: false }
     }
 
     #[test]
     fn a_comment_a_refused_sign_in_stopped_is_sent_again_once() {
         // A cleanup is under way: every stopped comment waits for it.
-        assert_eq!(comment_fate(true, false, false), Fate::Hold);
-        assert_eq!(comment_fate(true, true, true), Fate::Hold);
+        assert_eq!(comment_fate(true, false, &stopped("A-1", false)), Fate::Hold);
+        assert_eq!(comment_fate(true, true, &stopped("A-1", true)), Fate::Hold);
         // Fine after all: sent once more, but never a third time.
-        assert_eq!(comment_fate(false, true, false), Fate::Post);
-        assert_eq!(comment_fate(false, true, true), Fate::Lost);
-        assert_eq!(comment_fate(false, false, false), Fate::Lost);
+        assert_eq!(comment_fate(false, true, &stopped("A-1", false)), Fate::Post);
+        assert_eq!(comment_fate(false, true, &stopped("A-1", true)), Fate::Lost);
+        assert_eq!(comment_fate(false, false, &stopped("A-1", false)), Fate::Lost);
         // Two comments stopped by the same sign-out, one already resent.
         let held = vec![stopped("MIN-5", false), stopped("MIN-6", false), stopped("MIN-7", true)];
         let (post, lost) = settle_comments(held, true);
         assert_eq!(post.iter().map(|c| c.ticket.identifier.as_str()).collect::<Vec<_>>(), ["MIN-5", "MIN-6"]);
         assert!(post.iter().all(|c| c.resent && c.body == "Run started."));
-        assert_eq!(lost, ["MIN-7"]);
+        assert_eq!(lost.as_deref(), Some("MIN-7 didn't get its comment."));
         // Signed out after all: all lost, and said.
         let (post, lost) = settle_comments(vec![stopped("MIN-5", false), stopped("MIN-6", false)], false);
         assert!(post.is_empty());
-        assert_eq!(lost_line(&lost).as_deref(), Some("MIN-5 and MIN-6 didn't get their comments."));
+        assert_eq!(lost.as_deref(), Some("MIN-5 and MIN-6 didn't get their comments."));
         assert_eq!(lost_line(&["MIN-5".into()]).as_deref(), Some("MIN-5 didn't get its comment."));
         let three = ["A-1".to_string(), "A-2".into(), "A-3".into()];
         assert_eq!(lost_line(&three).as_deref(), Some("A-1, A-2 and A-3 didn't get their comments."));
@@ -2051,7 +2181,7 @@ mod tests {
 
     #[test]
     fn a_sign_out_while_reading_label_colors_is_said() {
-        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None };
+        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None, unsent: true };
         let tools = ["list_issues", "list_issue_labels"];
         let (c, _) = conn(
             vec![("list_issues", text(json!({"issues": []}))), ("list_issue_labels", Err(LinearError::SignedOut(out.clone())))],
@@ -2067,6 +2197,34 @@ mod tests {
         );
         let (found, _) = futures::executor::block_on(search_with_colors(&c, "factory", "", true));
         assert_eq!(found, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_comment_linear_may_have_taken_is_never_sent_again() {
+        // Its request was answered (or not at all) before another request
+        // got the final 401: Linear may have taken it.
+        let maybe = stopped("MIN-5", false).unsure();
+        assert_eq!(comment_fate(true, true, &maybe), Fate::Hold, "waits for the cleanup all the same");
+        assert_eq!(comment_fate(false, true, &maybe), Fate::Lost, "fine after all: still not sent again");
+        let held = vec![stopped("MIN-4", false), maybe, stopped("MIN-6", false).unsure()];
+        let (post, said) = settle_comments(held, true);
+        assert_eq!(post.iter().map(|c| c.ticket.identifier.as_str()).collect::<Vec<_>>(), ["MIN-4"]);
+        assert_eq!(said.as_deref(), Some("MIN-5 and MIN-6 may not have got their comments."));
+        let (post, said) = settle_comments(vec![stopped("MIN-4", false), stopped("MIN-5", false).unsure()], false);
+        assert!(post.is_empty());
+        assert_eq!(said.as_deref(), Some("MIN-4 didn't get its comment. MIN-5 may not have got its comment."));
+    }
+
+    #[test]
+    fn a_sign_in_ending_is_said_even_when_its_search_was_replaced() {
+        // `#123` replaced the Linear search while it waited on the renewal
+        // Linear then refused: the picker drops the answer, not the ending.
+        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 2, rejected: None, unsent: true };
+        let found: Result<Vec<Ticket>, LinearError> = Err(LinearError::SignedOut(out.clone()));
+        assert_eq!(stale_sign_out(found), Some(out));
+        // Anything else from a replaced search is dropped.
+        assert_eq!(stale_sign_out::<Vec<Ticket>>(Ok(Vec::new())), None);
+        assert_eq!(stale_sign_out::<Vec<Ticket>>(Err(LinearError::Call("busy".into()))), None);
     }
 
     fn key(refresh: &str) -> SessionKey {
@@ -2086,6 +2244,7 @@ mod tests {
             reason: linear_auth::REMOVED_ELSEWHERE.into(),
             at: "2026-12-11T23:14:32Z".into(),
             announced: true,
+            refused: None,
         });
         assert_eq!(
             linear.warning().as_deref(),

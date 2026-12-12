@@ -19,17 +19,42 @@ pub(crate) const REMOVED_ELSEWHERE: &str = "the Keychain entry was removed outsi
 /// failure to renew it may pass, so the sign-in is kept.
 const REJECTIONS: [&str; 3] = ["invalid_grant", "invalid_client", "unauthorized_client"];
 
-/// Which saved sign-in a session is: its refresh token, else its access
-/// token. Never shown or logged.
+/// Which saved sign-in a session is: a SHA-256 digest of its client
+/// registration, access token and refresh token, so a new bearer with the
+/// same refresh token is another session. Never shown or logged; the
+/// record keeps the digest of a refused one, never a token.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SessionKey(String);
 
 impl SessionKey {
     pub(crate) fn of(session: &OAuthSession) -> Self {
-        match &session.tokens.refresh_token {
-            Some(refresh) => SessionKey(format!("refresh:{refresh}")),
-            None => SessionKey(format!("access:{}", session.tokens.access_token)),
+        use sha2::{Digest as _, Sha256};
+        let registration = &session.client_registration;
+        let parts = [
+            Some(registration.client_id.as_str()),
+            registration.client_secret.as_deref(),
+            Some(session.tokens.access_token.as_str()),
+            session.tokens.refresh_token.as_deref(),
+        ];
+        let mut digest = Sha256::new();
+        for part in parts {
+            // Each part framed by its presence and length, so no two
+            // sessions share a digest by shifting text between parts.
+            match part {
+                Some(part) => {
+                    digest.update([1]);
+                    digest.update((part.len() as u64).to_le_bytes());
+                    digest.update(part.as_bytes());
+                }
+                None => digest.update([0]),
+            }
         }
+        SessionKey(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The digest, for the record.
+    pub(crate) fn digest(&self) -> &str {
+        &self.0
     }
 }
 
@@ -124,6 +149,19 @@ pub(crate) fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("linear-sign-in.lock")
 }
 
+/// The lock a renewal holds from its read of the saved sign-in through
+/// saving what Linear issued, in this instance and the other, so two never
+/// send Linear the same refresh token (Linear would refuse the second once
+/// it rotated it). Always taken before [`lock_path`]'s, never after; sign
+/// in and Sign out don't take it, so they never wait on Linear.
+pub(crate) fn renew_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("linear-renew.lock")
+}
+
+/// How long a renewal waits for Linear's token endpoint while it holds the
+/// renewal lock: well under the 20 seconds another waits for that lock.
+pub(crate) const RENEW_DEADLINE: Duration = Duration::from_secs(12);
+
 /// The lock every change to the saved sign-in (and the record) takes, in
 /// this process and the other instance, so a compare and the change it
 /// decides are one step. Released when dropped. Each holder opens the file
@@ -208,13 +246,15 @@ pub(crate) async fn save_if_same(vault: &dyn Vault, expected: &SessionKey, sessi
 }
 
 /// After Linear refused session `rejected`: delete the saved sign-in only
-/// if it is still that one, and say what was found.
+/// if it is still that one, and say what was found and done. A removal the
+/// store refused is [`AfterRejection::NotRemoved`], never `Delete`.
 pub(crate) async fn delete_if_refused(vault: &dyn Vault, rejected: Option<&SessionKey>) -> AfterRejection {
     let then = after_rejection(&vault.read().await, rejected);
     if then == AfterRejection::Delete
         && let Err(e) = vault.remove().await
     {
         log::warn!("could not forget the Linear sign-in: {e}");
+        return AfterRejection::NotRemoved(e);
     }
     then
 }
@@ -238,12 +278,21 @@ pub(crate) async fn sign_out_entry(vault: &dyn Vault) -> Result<(), String> {
 /// Where the provider keeps the saved sign-in (the Keychain, under the
 /// lock, or a fake in tests).
 pub(crate) trait SessionStore: Send + Sync {
+    /// The renewal lock ([`renew_lock_path`]), held while the guard lives;
+    /// `Err` when another kept it too long.
+    fn renewing(&self) -> BoxFuture<'static, Result<RenewGuard, String>>;
     /// The saved sign-in.
     fn load(&self) -> BoxFuture<'static, SavedRead>;
     /// Save a renewed sign-in over `expected` ([`save_if_same`], under the
     /// lock); [`Saved::Gone`] once the sign-in it belongs to ended here.
     fn save_if(&self, expected: SessionKey, session: OAuthSession) -> BoxFuture<'static, Saved>;
 }
+
+/// A held renewal lock: released when dropped.
+pub(crate) type RenewGuard = Box<dyn std::any::Any + Send>;
+
+/// A timer: resolves after the duration.
+pub(crate) type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 // ---- The token provider -------------------------------------------------
 
@@ -306,10 +355,18 @@ pub(crate) struct LinearTokens {
     refusals: Mutex<RefusalLog>,
     /// The sign-in ([`super::linear::SignInEpoch`]) it belongs to.
     epoch: u64,
+    /// Bounds the token request ([`RENEW_DEADLINE`]).
+    sleep: Sleep,
 }
 
 impl LinearTokens {
-    pub(crate) fn new(session: OAuthSession, http: Arc<dyn HttpClient>, store: Arc<dyn SessionStore>, epoch: u64) -> Self {
+    pub(crate) fn new(
+        session: OAuthSession,
+        http: Arc<dyn HttpClient>,
+        store: Arc<dyn SessionStore>,
+        epoch: u64,
+        sleep: Sleep,
+    ) -> Self {
         LinearTokens {
             held: Mutex::new(Held { saved: SessionKey::of(&session), session, issued: false, retired: false }),
             http,
@@ -318,6 +375,7 @@ impl LinearTokens {
             log: Mutex::new(RefreshLog::default()),
             refusals: Mutex::new(RefusalLog::default()),
             epoch,
+            sleep,
         }
     }
 
@@ -428,8 +486,18 @@ impl LinearTokens {
     }
 
     /// Renew once: take a newer saved sign-in (renewing it too if it has
-    /// expired), else ask Linear.
+    /// expired), else ask Linear. Holds the renewal lock throughout, so
+    /// another instance renewing meanwhile is waited for and its renewal
+    /// taken, never raced with the same refresh token.
     async fn renew(&self) -> Refresh {
+        if self.retired() {
+            return Refresh::Gone;
+        }
+        let _renewing = match self.store.renewing().await {
+            Ok(guard) => guard,
+            // Never a reason to drop the sign-in.
+            Err(e) => return Refresh::Transient(e),
+        };
         if self.retired() {
             return Refresh::Gone;
         }
@@ -460,15 +528,26 @@ impl LinearTokens {
         };
         let tap = Arc::new(StatusTap::new(self.http.clone()));
         let http: Arc<dyn HttpClient> = tap.clone();
-        let renewed = oauth::refresh_tokens(
+        let resource = oauth::canonical_server_uri(&mine.resource);
+        let request = oauth::refresh_tokens(
             &http,
             &mine.token_endpoint,
             &refresh_token,
             &mine.client_registration.client_id,
-            &oauth::canonical_server_uri(&mine.resource),
+            &resource,
             mine.client_registration.client_secret.as_deref(),
-        )
-        .await;
+        );
+        // Bounded, as the renewal lock is held meanwhile.
+        let deadline = (self.sleep)(RENEW_DEADLINE);
+        let renewed = match futures::future::select(std::pin::pin!(request), deadline).await {
+            futures::future::Either::Left((renewed, _)) => renewed,
+            futures::future::Either::Right(_) => {
+                return Refresh::Transient(format!(
+                    "Linear didn't answer within {} seconds",
+                    RENEW_DEADLINE.as_secs()
+                ));
+            }
+        };
         let mut tokens = match renewed {
             Ok(tokens) => tokens,
             Err(e) => {
@@ -527,9 +606,25 @@ fn refresh_failed(status: Option<u16>, e: &anyhow::Error, key: SessionKey, secre
     }
 }
 
-/// An OAuth error code as RFC 6749 spells them.
+/// The OAuth error codes RFC 6749 and RFC 6750 name: only these are shown,
+/// so an `error` field echoing anything else (a token) never is.
+const OAUTH_CODES: [&str; 12] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+    "access_denied",
+    "unsupported_response_type",
+    "server_error",
+    "temporarily_unavailable",
+    "invalid_token",
+    "insufficient_scope",
+];
+
 fn is_oauth_code(code: &str) -> bool {
-    !code.is_empty() && code.len() <= 40 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    OAUTH_CODES.contains(&code)
 }
 
 /// `text` on one line, at most 120 characters, with `secrets` redacted.
@@ -583,15 +678,105 @@ impl OAuthTokenProvider for LinearTokens {
 
 /// The HTTP client a connection's transport sends through: `inner`, telling
 /// the provider which bearer each 401 refused, so a failed call is
-/// classified by the token Linear actually refused ([`Refusal`]).
+/// classified by the token Linear actually refused ([`Refusal`]), and
+/// `deliveries` what Linear answered each watched tool call.
 pub(crate) struct Watched {
     inner: Arc<dyn HttpClient>,
     tokens: Arc<LinearTokens>,
+    deliveries: Arc<Deliveries>,
 }
 
 impl Watched {
-    pub(crate) fn new(inner: Arc<dyn HttpClient>, tokens: Arc<LinearTokens>) -> Self {
-        Watched { inner, tokens }
+    pub(crate) fn new(inner: Arc<dyn HttpClient>, tokens: Arc<LinearTokens>, deliveries: Arc<Deliveries>) -> Self {
+        Watched { inner, tokens, deliveries }
+    }
+}
+
+/// Whether Linear took a tool call that failed, as far as the HTTP requests
+/// that carried it show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// No request carried it: it never left the app.
+    Unsent,
+    /// Every request that carried it was answered 401: Linear refused it.
+    Refused,
+    /// Linear may have taken it: a request carrying it was answered
+    /// otherwise, or not at all (or another call had the same body).
+    Unsure,
+}
+
+/// The tool calls of one connection whose delivery is watched: each by its
+/// `params` as sent, with the last status Linear answered each JSON-RPC
+/// request carrying them (`None` while unanswered). Zed's client fails
+/// every call waiting on the connection when one request gets a final
+/// 401, so a call's own error doesn't say whether Linear took it; this
+/// does.
+#[derive(Default)]
+pub(crate) struct Deliveries {
+    next: std::sync::atomic::AtomicU64,
+    watches: Mutex<std::collections::HashMap<u64, WatchedCall>>,
+}
+
+struct WatchedCall {
+    params: serde_json::Value,
+    sends: std::collections::HashMap<String, Option<u16>>,
+}
+
+impl Deliveries {
+    /// Watch the call with `params` (as serialized for `tools/call`).
+    pub(crate) fn watch(&self, params: serde_json::Value) -> u64 {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let call = WatchedCall { params, sends: Default::default() };
+        self.watches.lock().unwrap().insert(id, call);
+        id
+    }
+
+    /// Stop watching call `id`: whether Linear took it.
+    pub(crate) fn finish(&self, id: u64) -> Delivery {
+        let Some(call) = self.watches.lock().unwrap().remove(&id) else {
+            return Delivery::Unsure;
+        };
+        if call.sends.is_empty() {
+            Delivery::Unsent
+        } else if call.sends.values().all(|status| *status == Some(401)) {
+            Delivery::Refused
+        } else {
+            Delivery::Unsure
+        }
+    }
+
+    /// A request is going out with `body`: the watched calls it carries,
+    /// and its JSON-RPC id.
+    fn sending(&self, body: &[u8]) -> Option<(Vec<u64>, String)> {
+        let mut watches = self.watches.lock().unwrap();
+        if watches.is_empty() {
+            return None;
+        }
+        let message: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if message.get("method").and_then(|m| m.as_str()) != Some("tools/call") {
+            return None;
+        }
+        let rpc_id = message.get("id")?.to_string();
+        let params = message.get("params")?;
+        let carried: Vec<u64> = watches
+            .iter_mut()
+            .filter(|(_, call)| call.params == *params)
+            .map(|(id, call)| {
+                call.sends.insert(rpc_id.clone(), None);
+                *id
+            })
+            .collect();
+        (!carried.is_empty()).then_some((carried, rpc_id))
+    }
+
+    /// Linear answered `status` to request `rpc_id` carrying `carried`.
+    fn answered(&self, carried: &[u64], rpc_id: &str, status: u16) {
+        let mut watches = self.watches.lock().unwrap();
+        for id in carried {
+            if let Some(call) = watches.get_mut(id) {
+                call.sends.insert(rpc_id.to_string(), Some(status));
+            }
+        }
     }
 }
 
@@ -611,12 +796,22 @@ impl HttpClient for Watched {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
+        // Zed's transport sends each message as bytes in memory.
+        let carried = match &req.body().0 {
+            http_client::Inner::Bytes(bytes) => self.deliveries.sending(bytes.get_ref()),
+            _ => None,
+        };
         let sent = self.inner.send(req);
         let tokens = self.tokens.clone();
+        let deliveries = self.deliveries.clone();
         Box::pin(async move {
             let response = sent.await?;
-            if response.status().as_u16() == 401 {
+            let status = response.status().as_u16();
+            if status == 401 {
                 tokens.note_refused(bearer.as_deref());
+            }
+            if let Some((carried, rpc_id)) = carried {
+                deliveries.answered(&carried, &rpc_id, status);
             }
             Ok(response)
         })
@@ -666,6 +861,9 @@ impl HttpClient for StatusTap {
 pub(crate) enum AfterRejection {
     /// It is still the refused one: delete it.
     Delete,
+    /// It is still the refused one, and the Keychain refused to remove it:
+    /// the ending stays recorded (with its digest) while it is there.
+    NotRemoved(String),
     /// It is another (another instance renewed or signed in): keep it.
     Adopt,
     /// There is none any more.
@@ -692,6 +890,11 @@ pub(crate) struct Ended {
     /// Whether the toast said so already (once per ending).
     #[serde(default)]
     pub(crate) announced: bool,
+    /// The digest ([`SessionKey::digest`]) of the session Linear refused,
+    /// when known: while that session is still saved (the Keychain didn't
+    /// let it be removed), the sign-in stays ended. Never a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refused: Option<String>,
 }
 
 /// `~/.openorchestra/linear-sign-in.json`: whether the user signed in to
@@ -741,7 +944,8 @@ pub(crate) fn write_record(path: &Path, record: &SignInRecord) {
 /// What the Keychain holds for the sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keychain {
-    Present,
+    /// A sign-in, and which.
+    Present(SessionKey),
     Missing,
     Unreadable(String),
 }
@@ -749,7 +953,7 @@ pub(crate) enum Keychain {
 impl Keychain {
     pub(crate) fn of(read: &Result<Option<OAuthSession>, String>) -> Self {
         match read {
-            Ok(Some(_)) => Keychain::Present,
+            Ok(Some(session)) => Keychain::Present(SessionKey::of(session)),
             Ok(None) => Keychain::Missing,
             Err(e) => Keychain::Unreadable(e.clone()),
         }
@@ -774,22 +978,63 @@ pub(crate) enum Standing {
 /// here.
 pub(crate) fn standing(record: &SignInRecord, keychain: &Keychain, now: &str) -> (Standing, Option<SignInRecord>) {
     let changed = |new: SignInRecord| (new != *record).then_some(new);
+    let gone = |ended: Ended| {
+        let toast = !ended.announced;
+        let announced = Ended { announced: true, ..ended.clone() };
+        let write = changed(SignInRecord { signed_in: true, ended: Some(announced) });
+        (Standing::Gone { ended, toast }, write)
+    };
     match keychain {
-        Keychain::Present => (Standing::SignedIn, changed(SignInRecord::signed_in())),
-        Keychain::Missing if record.signed_in => {
-            let ended = record.ended.clone().unwrap_or_else(|| Ended {
-                reason: REMOVED_ELSEWHERE.to_string(),
-                at: now.to_string(),
-                announced: false,
-            });
-            let toast = !ended.announced;
-            let announced = Ended { announced: true, ..ended.clone() };
-            let write = changed(SignInRecord { signed_in: true, ended: Some(announced) });
-            (Standing::Gone { ended, toast }, write)
-        }
+        // The session Linear refused, still saved: still ended.
+        Keychain::Present(key) if still_refused(record, key) => gone(record.ended.clone().expect("checked")),
+        // Any other: signed in (again).
+        Keychain::Present(_) => (Standing::SignedIn, changed(SignInRecord::signed_in())),
+        Keychain::Missing if record.signed_in => gone(record.ended.clone().unwrap_or_else(|| Ended {
+            reason: REMOVED_ELSEWHERE.to_string(),
+            at: now.to_string(),
+            announced: false,
+            refused: None,
+        })),
         Keychain::Missing => (Standing::SignedOut, None),
         Keychain::Unreadable(e) => (Standing::Unreadable(e.clone()), None),
     }
+}
+
+/// Whether the saved session `key` is the one whose ending `record` keeps.
+pub(crate) fn still_refused(record: &SignInRecord, key: &SessionKey) -> bool {
+    record.signed_in
+        && record.ended.as_ref().and_then(|e| e.refused.as_deref()) == Some(key.digest())
+}
+
+/// What recording an ending (`reason`, at `now`; `refused`, the session
+/// Linear refused) does to `record`: the record to write, the ending to
+/// show, and whether to raise the toast. An ending already recorded for
+/// this sign-in (another instance's, or the standing check's) keeps its
+/// reason and time, and its toast is raised once only. `None` for the
+/// ending when the user had signed out on purpose (or never signed in).
+pub(crate) fn record_ending(
+    record: &SignInRecord,
+    reason: &str,
+    now: &str,
+    refused: Option<&SessionKey>,
+) -> (Option<SignInRecord>, Option<Ended>, bool) {
+    if !record.signed_in {
+        return (None, None, false);
+    }
+    let digest = refused.map(|k| k.digest().to_string());
+    let same_ending = |e: &Ended| match (&e.refused, &digest) {
+        (Some(was), Some(now)) => was == now,
+        _ => true,
+    };
+    let (ended, toast) = match record.ended.clone().filter(same_ending) {
+        Some(was) => {
+            let toast = !was.announced;
+            (Ended { announced: true, refused: was.refused.or(digest), ..was }, toast)
+        }
+        None => (Ended { reason: reason.to_string(), at: now.to_string(), announced: true, refused: digest }, true),
+    };
+    let new = SignInRecord { signed_in: true, ended: Some(ended.clone()) };
+    ((new != *record).then_some(new), Some(ended), toast)
 }
 
 /// The toast for a sign-in that ended (`also` adds what it cost).
@@ -915,15 +1160,274 @@ mod tests {
 
     const NOW: &str = "2026-12-11T23:14:32Z";
 
+    fn present() -> Keychain {
+        Keychain::Present(key("r1"))
+    }
+
+    #[test]
+    fn a_new_bearer_with_the_same_refresh_token_is_another_session() {
+        let old = session(Some("r1"), "a1");
+        let new = session(Some("r1"), "a2");
+        assert_ne!(SessionKey::of(&old), SessionKey::of(&new));
+        // Another client registration too.
+        let mut other_client = old.clone();
+        other_client.client_registration.client_id = "other".into();
+        assert_ne!(SessionKey::of(&old), SessionKey::of(&other_client));
+        // No refresh token is not an empty one.
+        assert_ne!(SessionKey::of(&session(None, "a1")), SessionKey::of(&session(Some(""), "a1")));
+        // A session read back from the Keychain's JSON is the same one.
+        let mut dated = expired_session("r1", "a1");
+        dated.tokens.expires_at = Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_797_030_727_123));
+        let back: OAuthSession = serde_json::from_slice(&serde_json::to_vec(&dated).unwrap()).unwrap();
+        assert_eq!(SessionKey::of(&back), SessionKey::of(&dated));
+        // The digest shows no token.
+        let digest = SessionKey::of(&old).digest().to_string();
+        assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+    }
+
+    #[test]
+    fn another_instances_new_bearer_is_taken_and_never_deleted() {
+        // The other instance got a new bearer; Linear kept the refresh token.
+        let mine = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(session(Some("r1"), "a2")));
+        let t = tokens(&store, &linear(renewed), mine.clone());
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Adopted);
+        assert_eq!(t.access_token().as_deref(), Some("a2"));
+        // A 401 to the old bearer: the cleanup keeps the new one.
+        let refused = SessionKey::of(&mine);
+        assert_eq!(futures::executor::block_on(delete_if_refused(&*store, Some(&refused))), AfterRejection::Adopt);
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+        // And a renewal of the old one isn't saved over it.
+        let saved = futures::executor::block_on(save_if_same(&*store, &refused, session(Some("r2"), "a3")));
+        assert!(matches!(saved, Saved::Replaced(_)));
+    }
+
+    /// Linear rotating refresh tokens: `r1` is renewed once, as `a2`/`r2`;
+    /// sent again afterwards it is refused (`invalid_grant`). The first
+    /// answer waits for `gate`.
+    struct RotatingLinear {
+        used: Mutex<Vec<String>>,
+        gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl HttpClient for RotatingLinear {
+        fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+            None
+        }
+        fn proxy(&self) -> Option<&http_client::Url> {
+            None
+        }
+        fn send(&self, mut req: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+            let mut body = String::new();
+            futures::AsyncReadExt::read_to_string(req.body_mut(), &mut body).now_or_never().unwrap().unwrap();
+            let refresh = url::form_urlencoded::parse(body.as_bytes())
+                .find(|(k, _)| k == "refresh_token")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let reused = {
+                let mut used = self.used.lock().unwrap();
+                let reused = used.contains(&refresh);
+                used.push(refresh.clone());
+                reused
+            };
+            let gate = self.gate.lock().unwrap().take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.ok();
+                }
+                let (status, body) =
+                    if reused { (400, r#"{"error":"invalid_grant"}"#.to_string()) } else { renewed(&refresh)? };
+                Ok(Response::builder().status(status).body(AsyncBody::from(body))?)
+            }
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn two_instances_never_renew_the_same_refresh_token() {
+        use futures::task::LocalSpawnExt as _;
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let (open_gate, gate) = futures::channel::oneshot::channel();
+        let http = Arc::new(RotatingLinear { used: Mutex::new(Vec::new()), gate: Mutex::new(Some(gate)) });
+        // Two instances: each its own provider, one Keychain and one lock.
+        let a = Arc::new(LinearTokens::new(s.clone(), http.clone(), store.clone(), 1, never()));
+        let b = Arc::new(LinearTokens::new(s, http.clone(), store.clone(), 1, never()));
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = pool.spawner();
+        let results = Arc::new(Mutex::new(Vec::new()));
+        for (name, t) in [("a", a.clone()), ("b", b.clone())] {
+            let results = results.clone();
+            spawner
+                .spawn_local(async move {
+                    let renewed = t.try_refresh().await.unwrap();
+                    results.lock().unwrap().push((name, renewed));
+                })
+                .unwrap();
+            // A's token request is out (and its answer delayed) before B starts.
+            pool.run_until_stalled();
+        }
+        assert_eq!(http.used.lock().unwrap().len(), 1, "B waits for A's renewal, not racing it");
+        open_gate.send(()).unwrap();
+        pool.run();
+        assert_eq!(*http.used.lock().unwrap(), ["r1"], "r1 is sent once");
+        assert_eq!(*results.lock().unwrap(), [("a", true), ("b", true)]);
+        assert_eq!(store.refresh_token().as_deref(), Some("r2"), "A's renewal is saved");
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+        assert!(matches!(b.last_refresh().1, Some(Refresh::Adopted(_))), "B takes it");
+        assert_eq!(b.access_token().as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn a_token_request_that_never_answers_gives_up_and_keeps_the_sign_in() {
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        // Never opened (its sender kept, so it never closes either).
+        let (_never_opened, gate) = futures::channel::oneshot::channel::<()>();
+        let http = Arc::new(RotatingLinear { used: Mutex::new(Vec::new()), gate: Mutex::new(Some(gate)) });
+        let fired: Sleep = Arc::new(|_| futures::future::ready(()).boxed());
+        let t = Arc::new(LinearTokens::new(s, http, store.clone(), 1, fired));
+        assert!(!futures::executor::block_on(t.try_refresh()).unwrap());
+        assert_eq!(t.last_refresh().1, Some(Refresh::Transient("Linear didn't answer within 12 seconds".into())));
+        assert_eq!(store.saves.load(Ordering::SeqCst) + store.removes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_refused_session_the_keychain_kept_stays_ended() {
+        let refused = SessionKey::of(&session(Some("refresh-secret"), "access-secret"));
+        let store = FakeStore::holding(Some(session(Some("refresh-secret"), "access-secret")));
+        store.refuse_removes.store(true, Ordering::SeqCst);
+        let then = futures::executor::block_on(delete_if_refused(&*store, Some(&refused)));
+        assert_eq!(then, AfterRejection::NotRemoved("removal refused".into()));
+        // Recorded with its digest.
+        let (write, ended, toast) = record_ending(&SignInRecord::signed_in(), "Linear ended the sign-in (invalid_grant)", NOW, Some(&refused));
+        assert!(toast);
+        let record = write.expect("recorded");
+        assert_eq!(ended.as_ref().and_then(|e| e.refused.as_deref()), Some(refused.digest()));
+        // The next check still finds it: still ended, not signed in.
+        let (now, _) = standing(&record, &Keychain::Present(refused.clone()), "later");
+        assert!(matches!(now, Standing::Gone { toast: false, .. }), "{now:?}");
+        // A sign-in that replaced it (this app, another or an older build): signed in.
+        let other = Keychain::Present(SessionKey::of(&session(Some("r9"), "a9")));
+        assert_eq!(standing(&record, &other, "later"), (Standing::SignedIn, Some(SignInRecord::signed_in())));
+        // Gone at last: still ended, with its own reason.
+        let (now, _) = standing(&record, &Keychain::Missing, "later");
+        assert!(matches!(now, Standing::Gone { ended, .. } if ended.reason.contains("invalid_grant")));
+        // The record never holds a token.
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("secret"), "{json}");
+    }
+
+    #[test]
+    fn one_ending_is_said_once_however_many_notice_it() {
+        let refused = SessionKey::of(&session(Some("r1"), "a1"));
+        // The first observer (an instance that deleted the entry) records it.
+        let reason = "Linear ended the sign-in (invalid_grant)";
+        let (write, ended, toast) = record_ending(&SignInRecord::signed_in(), reason, NOW, Some(&refused));
+        assert!(toast);
+        let record = write.unwrap();
+        // A second (a cached call finding the entry gone): same reason and
+        // time, no second toast, nothing to write.
+        let (write, again, toast) = record_ending(&record, REMOVED_ELSEWHERE, "later", None);
+        assert!(!toast);
+        assert_eq!(write, None);
+        assert_eq!(again, ended);
+        // The standing check recorded it first (unannounced by a call):
+        // the call's cleanup keeps its reason, and the toast is raised once.
+        let (_, write) = standing(&SignInRecord::signed_in(), &Keychain::Missing, NOW);
+        let checked = write.unwrap();
+        let (write, ended, toast) = record_ending(&checked, reason, "later", Some(&refused));
+        assert!(!toast, "the standing check said it already");
+        assert_eq!(ended.as_ref().map(|e| (e.reason.as_str(), e.at.as_str())), Some((REMOVED_ELSEWHERE, NOW)));
+        assert_eq!(write.and_then(|r| r.ended).and_then(|e| e.refused), Some(refused.digest().to_string()));
+        // A deliberate sign-out: nothing recorded or said.
+        assert_eq!(record_ending(&SignInRecord::signed_out(), reason, NOW, None), (None, None, false));
+        // Another session refused after a new sign-in by an older build
+        // (the record still has the old ending): a new ending.
+        let newer = SessionKey::of(&session(Some("r9"), "a9"));
+        let (_, ended, toast) = record_ending(&record, reason, "later", Some(&newer));
+        assert!(toast);
+        assert_eq!(ended.map(|e| e.at), Some("later".to_string()));
+    }
+
+    /// A tools/call request carrying `params` as JSON-RPC request `id`.
+    fn tool_call(id: u64, params: &serde_json::Value, bearer: &str) -> Request<AsyncBody> {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        Request::builder()
+            .method("POST")
+            .uri("https://mcp.linear.app/mcp")
+            .header("Authorization", format!("Bearer {bearer}"))
+            .body(AsyncBody::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_call_is_refused_only_when_every_request_carrying_it_got_a_401() {
+        let comment = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "u1", "body": "Run started."}});
+        let search = serde_json::json!({"name": "list_issues", "arguments": {"query": "x"}});
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        // Linear takes the comment (`ok`), and refuses anything sent with `bad`.
+        let http = linear_mcp(renewed, |bearer| if bearer == Some("bad") { 401 } else { 200 });
+        let t = tokens(&store, &http, s);
+        let send = |deliveries: &Arc<Deliveries>, req| {
+            futures::executor::block_on(Watched::new(http.clone(), t.clone(), deliveries.clone()).send(req)).unwrap()
+        };
+        // The comment was accepted; then another request got the final 401
+        // and Zed failed every call waiting: Linear may have taken it.
+        let deliveries = Arc::new(Deliveries::default());
+        let watch = deliveries.watch(comment.clone());
+        send(&deliveries, tool_call(5, &comment, "ok"));
+        send(&deliveries, tool_call(6, &search, "bad"));
+        send(&deliveries, tool_call(6, &search, "bad"));
+        assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        // Refused, and refused again after the renewal: not taken.
+        let watch = deliveries.watch(comment.clone());
+        send(&deliveries, tool_call(7, &comment, "bad"));
+        send(&deliveries, tool_call(7, &comment, "bad"));
+        assert_eq!(deliveries.finish(watch), Delivery::Refused);
+        // Refused, then taken after the renewal.
+        let watch = deliveries.watch(comment.clone());
+        send(&deliveries, tool_call(8, &comment, "bad"));
+        send(&deliveries, tool_call(8, &comment, "ok"));
+        assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        // Never sent (the connection died first).
+        let watch = deliveries.watch(comment.clone());
+        send(&deliveries, tool_call(9, &search, "bad"));
+        assert_eq!(deliveries.finish(watch), Delivery::Unsent);
+        // Two calls with the same body: either request may be either's.
+        let first = deliveries.watch(comment.clone());
+        let second = deliveries.watch(comment.clone());
+        send(&deliveries, tool_call(10, &comment, "ok"));
+        send(&deliveries, tool_call(11, &comment, "bad"));
+        assert_eq!(deliveries.finish(first), Delivery::Unsure);
+        assert_eq!(deliveries.finish(second), Delivery::Unsure);
+        // Nothing is kept once a call is done.
+        assert!(deliveries.watches.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_params_watched_are_the_params_zed_sends() {
+        use context_server::types::CallToolParams;
+        let args = serde_json::json!({"issueId": "u1", "body": "Run started."});
+        let params = CallToolParams { name: "save_comment".into(), arguments: Some(args), meta: None };
+        let deliveries = Deliveries::default();
+        let watch = deliveries.watch(serde_json::to_value(&params).unwrap());
+        // As Zed's client writes a request.
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params});
+        let carried = deliveries.sending(&serde_json::to_vec(&request).unwrap());
+        assert_eq!(carried, Some((vec![watch], "3".to_string())));
+    }
+
     #[test]
     fn the_standing_table() {
         let none = SignInRecord::default();
         let was_in = SignInRecord::signed_in();
         // Record yes, entry present: signed in, nothing written.
-        assert_eq!(standing(&was_in, &Keychain::Present, NOW), (Standing::SignedIn, None));
+        assert_eq!(standing(&was_in, &present(), NOW), (Standing::SignedIn, None));
         // Record yes, entry missing: gone, the toast once, the record says it was.
         let (now, write) = standing(&was_in, &Keychain::Missing, NOW);
-        let ended = Ended { reason: REMOVED_ELSEWHERE.into(), at: NOW.into(), announced: false };
+        let ended = Ended { reason: REMOVED_ELSEWHERE.into(), at: NOW.into(), announced: false, refused: None };
         assert_eq!(now, Standing::Gone { ended: ended.clone(), toast: true });
         let written = write.expect("the ending is recorded");
         assert_eq!(written.ended, Some(Ended { announced: true, ..ended.clone() }));
@@ -934,13 +1438,13 @@ mod tests {
             (Standing::Gone { ended: Ended { announced: true, ..ended }, toast: false }, None)
         );
         // Record no (or none), entry present: signed in, recorded quietly.
-        assert_eq!(standing(&none, &Keychain::Present, NOW), (Standing::SignedIn, Some(SignInRecord::signed_in())));
+        assert_eq!(standing(&none, &present(), NOW), (Standing::SignedIn, Some(SignInRecord::signed_in())));
         assert_eq!(
-            standing(&SignInRecord::signed_out(), &Keychain::Present, NOW),
+            standing(&SignInRecord::signed_out(), &present(), NOW),
             (Standing::SignedIn, Some(SignInRecord::signed_in()))
         );
         // Signed in again elsewhere after an ending: the warning clears.
-        assert_eq!(standing(&written, &Keychain::Present, NOW), (Standing::SignedIn, Some(SignInRecord::signed_in())));
+        assert_eq!(standing(&written, &present(), NOW), (Standing::SignedIn, Some(SignInRecord::signed_in())));
         // Record no, entry missing: signed out, no warning.
         assert_eq!(standing(&none, &Keychain::Missing, NOW), (Standing::SignedOut, None));
         assert_eq!(standing(&SignInRecord::signed_out(), &Keychain::Missing, NOW), (Standing::SignedOut, None));
@@ -952,7 +1456,7 @@ mod tests {
         // An ending this app recorded keeps its own reason.
         let mine = SignInRecord {
             signed_in: true,
-            ended: Some(Ended { reason: "Linear ended the sign-in (invalid_grant)".into(), at: NOW.into(), announced: true }),
+            ended: Some(Ended { reason: "Linear ended the sign-in (invalid_grant)".into(), at: NOW.into(), announced: true, refused: None }),
         };
         let (now, write) = standing(&mine, &Keychain::Missing, "later");
         assert_eq!(now, Standing::Gone { ended: mine.ended.clone().unwrap(), toast: false });
@@ -966,7 +1470,7 @@ mod tests {
         assert_eq!(read_record(&path), SignInRecord::default(), "missing");
         let record = SignInRecord {
             signed_in: true,
-            ended: Some(Ended { reason: "Linear ended the sign-in (invalid_grant)".into(), at: NOW.into(), announced: true }),
+            ended: Some(Ended { reason: "Linear ended the sign-in (invalid_grant)".into(), at: NOW.into(), announced: true, refused: None }),
         };
         write_record(&path, &record);
         assert_eq!(read_record(&path), record);
@@ -1028,6 +1532,10 @@ mod tests {
         removes: AtomicUsize,
         on_read: Mutex<Option<OnRead>>,
         refuse_writes: std::sync::atomic::AtomicBool,
+        refuse_removes: std::sync::atomic::AtomicBool,
+        /// The renewal lock, shared by every provider over this store (the
+        /// two instances).
+        renew_lock: Arc<futures::lock::Mutex<()>>,
     }
 
     impl FakeStore {
@@ -1042,6 +1550,8 @@ mod tests {
                 removes: AtomicUsize::new(0),
                 on_read: Mutex::new(None),
                 refuse_writes: std::sync::atomic::AtomicBool::new(false),
+                refuse_removes: std::sync::atomic::AtomicBool::new(false),
+                renew_lock: Arc::new(futures::lock::Mutex::new(())),
             })
         }
 
@@ -1076,6 +1586,9 @@ mod tests {
             async { Ok(()) }.boxed_local()
         }
         fn remove(&self) -> LocalBoxFuture<'static, Result<(), String>> {
+            if self.refuse_removes.load(Ordering::SeqCst) {
+                return async { Err("removal refused".to_string()) }.boxed_local();
+            }
             self.removes.fetch_add(1, Ordering::SeqCst);
             self.set(Ok(None));
             async { Ok(()) }.boxed_local()
@@ -1083,6 +1596,10 @@ mod tests {
     }
 
     impl SessionStore for FakeStore {
+        fn renewing(&self) -> BoxFuture<'static, Result<RenewGuard, String>> {
+            let lock = self.renew_lock.clone();
+            async move { Ok(Box::new(lock.lock_owned().await) as RenewGuard) }.boxed()
+        }
         fn load(&self) -> BoxFuture<'static, SavedRead> {
             let saved = self.read_now();
             async move { saved }.boxed()
@@ -1160,7 +1677,12 @@ mod tests {
     }
 
     fn tokens(store: &Arc<FakeStore>, http: &Arc<FakeLinear>, session: OAuthSession) -> Arc<LinearTokens> {
-        Arc::new(LinearTokens::new(session, http.clone(), store.clone(), 7))
+        Arc::new(LinearTokens::new(session, http.clone(), store.clone(), 7, never()))
+    }
+
+    /// A timer that never fires.
+    fn never() -> Sleep {
+        Arc::new(|_| futures::future::pending().boxed())
     }
 
     /// Linear renews refresh token `r1` as `a2`/`r2`, `r2` as `a3`/`r3` and so on.
@@ -1174,7 +1696,7 @@ mod tests {
     /// send, and on a 401 renew and send once more. `true` when it gave up
     /// on a 401 (the transport's challenge).
     async fn zed_send(t: &Arc<LinearTokens>, http: &Arc<FakeLinear>) -> bool {
-        let watched = Watched::new(http.clone(), t.clone());
+        let watched = Watched::new(http.clone(), t.clone(), Arc::new(Deliveries::default()));
         let send = |token: Option<String>| {
             let mut req = Request::builder().method("POST").uri("https://mcp.linear.app/mcp");
             if let Some(token) = token {
@@ -1257,6 +1779,12 @@ mod tests {
         }
         // An odd OAuth code is left out.
         let http = linear(|_| Ok((400, r#"{"error":"Bearer r1 secret-xyz"}"#.into())));
+        let t = tokens(&store, &http, s.clone());
+        futures::executor::block_on(t.try_refresh()).unwrap();
+        assert_eq!(t.last_refresh().1, Some(Refresh::Transient("Linear answered 400".into())));
+        // So is a code-shaped one that isn't an OAuth code (a short
+        // lowercase token echoed back).
+        let http = linear(|_| Ok((400, r#"{"error":"lowercase_secret_xyz"}"#.into())));
         let t = tokens(&store, &http, s.clone());
         futures::executor::block_on(t.try_refresh()).unwrap();
         assert_eq!(t.last_refresh().1, Some(Refresh::Transient("Linear answered 400".into())));
