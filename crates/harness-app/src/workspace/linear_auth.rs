@@ -548,6 +548,16 @@ impl LinearTokens {
         self.held.lock().unwrap().session.clone()
     }
 
+    /// The bearer a request may go out with now: the session in use's
+    /// access token, none once retired.
+    fn bearer(&self) -> Option<String> {
+        if !self.live() {
+            return None;
+        }
+        let held = self.held.lock().unwrap();
+        (!held.retired).then(|| held.session.tokens.access_token.clone())
+    }
+
     fn saved_key(&self) -> SessionKey {
         self.held.lock().unwrap().saved.clone()
     }
@@ -648,10 +658,15 @@ impl LinearTokens {
                 mine
             }
         };
+        // The sign-in may have ended while the saved one was read (Sign out,
+        // or another sign-in): Linear never gets its refresh token then.
+        if self.retired() {
+            return Refresh::Gone;
+        }
         let Some(refresh_token) = mine.tokens.refresh_token.clone() else {
             return Refresh::NoRefreshToken(SessionKey::of(&mine));
         };
-        let tap = Arc::new(StatusTap::new(self.http.clone()));
+        let tap = Arc::new(StatusTap::new(self.http.clone(), self.live.clone()));
         let http: Arc<dyn HttpClient> = tap.clone();
         let resource = oauth::canonical_server_uri(&mine.resource);
         let request = oauth::refresh_tokens(
@@ -770,12 +785,18 @@ fn expired(tokens: &oauth::OAuthTokens) -> bool {
 
 #[async_trait::async_trait]
 impl OAuthTokenProvider for LinearTokens {
+    /// The token to send: none once retired, or (Zed's margin) when it is
+    /// about to expire and can be renewed first. One that can't be renewed
+    /// (no refresh token) is offered whatever its expiry, so only Linear
+    /// refusing it ends the sign-in.
     fn access_token(&self) -> Option<String> {
         if !self.live() {
             return None;
         }
         let held = self.held.lock().unwrap();
-        (!held.retired && !expired(&held.session.tokens)).then(|| held.session.tokens.access_token.clone())
+        let tokens = &held.session.tokens;
+        let renewable = tokens.refresh_token.is_some();
+        (!held.retired && !(renewable && expired(tokens))).then(|| tokens.access_token.clone())
     }
 
     async fn try_refresh(&self) -> anyhow::Result<bool> {
@@ -785,8 +806,9 @@ impl OAuthTokenProvider for LinearTokens {
 
 impl LinearTokens {
     /// Renew, unless a renewal finished since generation `seen` (then its
-    /// result serves). An outcome that ends the sign-in is said
-    /// ([`Self::report`]) here, not left to the call that asked.
+    /// result serves). An outcome that ends the sign-in by itself (a
+    /// refused refresh token, or the entry gone) is said ([`Self::report`])
+    /// here, not left to the call that asked.
     pub(crate) async fn refresh_after(&self, seen: u64) -> bool {
         let _one_at_a_time = self.renewing.lock().await;
         {
@@ -805,7 +827,10 @@ impl LinearTokens {
             Refresh::Refreshed(_) | Refresh::Adopted(_) => {}
         }
         let renewed = outcome.renewed();
-        if matches!(outcome, Refresh::Rejected { .. } | Refresh::NoRefreshToken(_) | Refresh::Gone) {
+        // No refresh token is no ending by itself (a renewal Zed asks for
+        // ahead of a call, offline say): only Linear refusing the access
+        // token is, which the transport says ([`Reporting`]).
+        if matches!(outcome, Refresh::Rejected { .. } | Refresh::Gone) {
             // Final whatever the transport does next: no renewal follows.
             self.report(classify(Some(&any_challenge()), Some(&outcome), None));
         }
@@ -1055,30 +1080,43 @@ impl HttpClient for Watched {
         self.inner.proxy()
     }
 
-    fn send(&self, req: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
-        // Its sign-in ended (Sign out, here or elsewhere, or a new sign-in)
-        // while this request waited its turn: nothing is sent, with or
-        // without a bearer, and the call it carries stays unsent.
+    fn send(&self, mut req: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        let ended = || anyhow::anyhow!("the Linear sign-in this connection used has ended");
+        // Its sign-in ended here (Sign out, or a new sign-in) while this
+        // request waited its turn: nothing is sent, with or without a
+        // bearer, and the call it carries stays unsent.
         if self.tokens.retired() {
-            return Box::pin(async { Err(anyhow::anyhow!("the Linear sign-in this connection used has ended")) });
+            return Box::pin(async move { Err(ended()) });
         }
-        let bearer = req
-            .headers()
-            .get(http_client::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
-        // Zed's transport sends each message as bytes in memory.
-        let carried = match &req.body().0 {
-            http_client::Inner::Bytes(bytes) => self.deliveries.sending(Some(bytes.get_ref())),
-            http_client::Inner::Empty => None,
-            _ => self.deliveries.sending(None),
-        };
-        let sent = self.inner.send(req);
-        let tokens = self.tokens.clone();
-        let deliveries = self.deliveries.clone();
+        let (inner, tokens, deliveries) = (self.inner.clone(), self.tokens.clone(), self.deliveries.clone());
         Box::pin(async move {
-            let response = sent.await?;
+            // Checked again as it leaves, not only before the call: the
+            // other instance may have signed out (or in) while it queued
+            // behind another request. None saved (or one Linear refused)
+            // sends nothing; another instance's sign-in is sent instead.
+            if tokens.check_saved().await == SavedCheck::Gone || tokens.retired() {
+                return Err(ended());
+            }
+            let auth = http_client::http::header::AUTHORIZATION;
+            let built = req.headers().get(&auth).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            let bearer = match (built.map(str::to_string), tokens.bearer()) {
+                (None, _) => None,
+                (Some(built), Some(now)) if built == now => Some(now),
+                // The bearer was built from a session no longer in use.
+                (Some(_), Some(now)) => {
+                    let value = http_client::http::HeaderValue::from_str(&format!("Bearer {now}"))?;
+                    req.headers_mut().insert(auth, value);
+                    Some(now)
+                }
+                (Some(_), None) => return Err(ended()),
+            };
+            // Zed's transport sends each message as bytes in memory.
+            let carried = match &req.body().0 {
+                http_client::Inner::Bytes(bytes) => deliveries.sending(Some(bytes.get_ref())),
+                http_client::Inner::Empty => None,
+                _ => deliveries.sending(None),
+            };
+            let response = inner.send(req).await?;
             let status = response.status().as_u16();
             if status == 401 {
                 tokens.note_refused(bearer.as_deref());
@@ -1092,15 +1130,17 @@ impl HttpClient for Watched {
 }
 
 /// `inner`, keeping the status of the last answer (the token request's:
-/// Zed's refresh helper drops it).
+/// Zed's refresh helper drops it). Sends nothing once the sign-in it renews
+/// is no longer the app's (`live`), checked as the request leaves.
 struct StatusTap {
     inner: Arc<dyn HttpClient>,
     status: Arc<Mutex<Option<u16>>>,
+    live: Live,
 }
 
 impl StatusTap {
-    fn new(inner: Arc<dyn HttpClient>) -> Self {
-        StatusTap { inner, status: Arc::new(Mutex::new(None)) }
+    fn new(inner: Arc<dyn HttpClient>, live: Live) -> Self {
+        StatusTap { inner, status: Arc::new(Mutex::new(None)), live }
     }
 
     fn status(&self) -> Option<u16> {
@@ -1118,6 +1158,9 @@ impl HttpClient for StatusTap {
     }
 
     fn send(&self, req: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        if !(self.live)() {
+            return Box::pin(async { Err(anyhow::anyhow!("the Linear sign-in being renewed has ended")) });
+        }
         let sent = self.inner.send(req);
         let status = self.status.clone();
         Box::pin(async move {
@@ -1281,6 +1324,38 @@ pub(crate) fn usable(read: SavedRead, record: &SignInRecord) -> SavedRead {
     match read {
         Ok(Some(session)) if still_refused(record, &SessionKey::of(&session)) => Ok(None),
         other => other,
+    }
+}
+
+/// An ending this app found that may not be recorded yet: the sessions
+/// Linear's refusal ended, and the ending to record for them. Kept in
+/// memory from the moment it is found until a step holding the lock
+/// records it, removes the session, or finds another one saved, so a
+/// cleanup that is still waiting for the lock, or gave up on it, never
+/// lets the refused session count as signed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unrecorded {
+    pub(crate) refused: Refused,
+    pub(crate) ended: Ended,
+}
+
+/// `record`, with the ending of a refusal in `pending` that ended the saved
+/// session (`saved`), when `record` doesn't keep it already. The record
+/// unchanged when the saved session is another, none, or unreadable.
+pub(crate) fn with_unrecorded(record: &SignInRecord, pending: &[Unrecorded], saved: &SavedRead) -> SignInRecord {
+    let Ok(Some(session)) = saved else {
+        return record.clone();
+    };
+    let key = SessionKey::of(session);
+    if still_refused(record, &key) {
+        return record.clone();
+    }
+    match pending.iter().find(|p| p.refused.ends(&key)) {
+        Some(p) => SignInRecord {
+            signed_in: true,
+            ended: Some(Ended { refused: Some(key.digest().to_string()), ..p.ended.clone() }),
+        },
+        None => record.clone(),
     }
 }
 
@@ -1649,13 +1724,15 @@ mod tests {
     fn a_call_is_refused_only_when_every_request_carrying_it_got_a_401() {
         let comment = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "u1", "body": "Run started."}});
         let search = serde_json::json!({"name": "list_issues", "arguments": {"query": "x"}});
-        let s = session(Some("r1"), "a1");
-        let store = FakeStore::holding(Some(s.clone()));
         // Linear takes the comment (`ok`), and refuses anything sent with `bad`.
         let http = linear_mcp(renewed, |bearer| if bearer == Some("bad") { 401 } else { 200 });
-        let t = tokens(&store, &http, s);
-        let send = |deliveries: &Arc<Deliveries>, req| {
-            futures::executor::block_on(Watched::new(http.clone(), t.clone(), deliveries.clone()).send(req)).unwrap()
+        // Each request goes out with the bearer of the session in use (and
+        // saved) then: `ok`'s, or `bad`'s.
+        let send = |deliveries: &Arc<Deliveries>, req: Request<AsyncBody>| {
+            let bearer = req.headers()["Authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+            let s = session(Some("r1"), &bearer);
+            let t = tokens(&FakeStore::holding(Some(s.clone())), &http, s);
+            futures::executor::block_on(Watched::new(http.clone(), t, deliveries.clone()).send(req)).unwrap()
         };
         // The comment was accepted; then another request got the final 401
         // and Zed failed every call waiting: Linear may have taken it.
@@ -2346,10 +2423,17 @@ mod tests {
         let store = FakeStore::holding(Some(session(Some("r5"), "a5")));
         let http = linear_mcp(renewed, |bearer| if bearer == Some("a5") || bearer == Some("a1") { 401 } else { 200 });
         let t = tokens(&store, &http, mine);
-        assert!(matches!(call(&t, &http), Some(Failure::Call(_))), "try again");
-        // The next call renews it and goes through.
+        // Taken as the request leaves (never sent with a1), refused, renewed
+        // and sent again: the call goes through.
         assert_eq!(call(&t, &http), None);
         assert_eq!(store.refresh_token().as_deref(), Some("r6"));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+        // Refused again after its renewal too: try again, kept.
+        let store = FakeStore::holding(Some(session(Some("r5"), "a5")));
+        let http = linear_mcp(|_| Err(anyhow::anyhow!("offline")), |_| 401);
+        let t = tokens(&store, &http, session(Some("r1"), "a1"));
+        assert!(matches!(call(&t, &http), Some(Failure::Call(_))), "try again");
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
         // Its expired session is renewed before it is used, never sent bare.
         let mine = session(Some("r1"), "a1");
         let store = FakeStore::holding(Some(expired_session("r5", "a5")));
@@ -2789,11 +2873,197 @@ mod tests {
     }
 
     #[test]
+    fn an_ending_not_recorded_yet_keeps_its_session_refused() {
+        let refused = session(Some("r1"), "a1");
+        let key = SessionKey::of(&refused);
+        let reason = "Linear ended the sign-in (invalid_grant)";
+        // The cleanup gave up on the lock: the toast was raised, but the
+        // record still says signed in with no ending.
+        let pending = vec![Unrecorded {
+            refused: Refused::of(key.clone()),
+            ended: Ended { reason: reason.into(), at: NOW.into(), announced: true, refused: None },
+        }];
+        let record = SignInRecord::signed_in();
+        // Before, reopening New Task found the refused session and said
+        // signed in.
+        assert_eq!(standing(&record, &Keychain::Present(key.clone()), NOW).0, Standing::SignedIn);
+        // Now it stays ended, said once already, and never used.
+        let saved = Ok(Some(refused.clone()));
+        let merged = with_unrecorded(&record, &pending, &saved);
+        assert!(still_refused(&merged, &key));
+        let (now, _) = standing(&merged, &Keychain::Present(key.clone()), "later");
+        assert!(matches!(now, Standing::Gone { ref ended, toast: false } if ended.reason == reason), "{now:?}");
+        assert!(matches!(usable(saved.clone(), &merged), Ok(None)));
+        // The cleanup that records it later says it no more.
+        let (_, ended, toast) = record_ending(&merged, reason, "later", Some(&key));
+        assert!(!toast && ended.is_some_and(|e| e.at == NOW));
+        // A refused renewal never saved: the saved session it came from.
+        let renewed = Unrecorded {
+            refused: Refused { key: SessionKey::of(&session(Some("r2"), "a2")), renewed_from: Some(key.clone()) },
+            ..pending[0].clone()
+        };
+        assert!(still_refused(&with_unrecorded(&record, &[renewed], &saved), &key));
+        // Another session, none, or an unreadable entry: as it was.
+        assert_eq!(with_unrecorded(&record, &pending, &Ok(Some(session(Some("r9"), "a9")))), record);
+        assert_eq!(with_unrecorded(&record, &pending, &Ok(None)), record);
+        assert_eq!(with_unrecorded(&record, &pending, &Err("locked".into())), record);
+        assert_eq!(with_unrecorded(&record, &[], &saved), record);
+    }
+
+    #[test]
     fn an_expired_token_is_not_offered() {
         let s = expired_session("r1", "a1");
         let store = FakeStore::holding(Some(s.clone()));
         let t = tokens(&store, &linear(renewed), s);
         assert_eq!(t.access_token(), None);
         assert_eq!(t.epoch(), 7);
+    }
+
+    // ---- Round 5: every request checked where it leaves the app
+
+    /// Linear's MCP endpoint, holding its first answer until `gate` opens,
+    /// keeping the bearer each request carried.
+    struct BearerLinear {
+        bearers: Mutex<Vec<Option<String>>>,
+        gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl HttpClient for BearerLinear {
+        fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+            None
+        }
+        fn proxy(&self) -> Option<&http_client::Url> {
+            None
+        }
+        fn send(&self, req: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+            let bearer = req
+                .headers()
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_string);
+            self.bearers.lock().unwrap().push(bearer);
+            let gate = self.gate.lock().unwrap().take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.ok();
+                }
+                Ok(Response::builder().status(200).body(AsyncBody::from("{}".to_string()))?)
+            }
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn a_comment_queued_behind_a_request_is_not_sent_once_signed_out_elsewhere() {
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let (open_gate, gate) = futures::channel::oneshot::channel();
+        let http = Arc::new(BearerLinear { bearers: Mutex::new(Vec::new()), gate: Mutex::new(Some(gate)) });
+        let t = tokens(&store, &linear(renewed), s);
+        let deliveries = Arc::new(Deliveries::default());
+        let watched = Watched::new(http.clone(), t.clone(), deliveries.clone());
+        let search = serde_json::json!({"name": "list_issues", "arguments": {"query": "x"}});
+        let comment = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "u1", "body": "Run started."}});
+        // Both passed the check before the call; the search is out, held,
+        // and the comment waits its turn behind it.
+        let searching = deliveries.watch(search.clone());
+        let mut first = watched.send(tool_call(1, &search, "a1"));
+        assert!(first.as_mut().now_or_never().is_none());
+        let queued = deliveries.watch(comment.clone());
+        // The other instance signs out meanwhile (its local epoch here is
+        // unchanged, and the token is still good).
+        store.set(Ok(None));
+        // The comment's turn: it never leaves the app, and stays unsent.
+        assert!(futures::executor::block_on(watched.send(tool_call(2, &comment, "a1"))).is_err());
+        assert_eq!(http.bearers.lock().unwrap().len(), 1, "only the search went out");
+        assert_eq!(deliveries.finish(queued), Delivery::Unsent);
+        open_gate.send(()).unwrap();
+        assert!(futures::executor::block_on(first).is_ok());
+        deliveries.finish(searching);
+        // Another instance's newer sign-in instead: sent with its bearer,
+        // never the one the request was built with.
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let http = Arc::new(BearerLinear { bearers: Mutex::new(Vec::new()), gate: Mutex::new(None) });
+        let t = tokens(&store, &linear(renewed), s);
+        let watched = Watched::new(http.clone(), t, Arc::new(Deliveries::default()));
+        store.set(Ok(Some(session(Some("r7"), "a7"))));
+        assert!(futures::executor::block_on(watched.send(tool_call(3, &comment, "a1"))).is_ok());
+        assert_eq!(*http.bearers.lock().unwrap(), [Some("a7".to_string())]);
+    }
+
+    #[test]
+    fn a_renewal_sends_no_token_request_once_its_sign_in_ended_during_the_read() {
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Sign out begins while the saved sign-in is being read; the read
+        // still returns the old session.
+        let ending = live.clone();
+        *store.on_read.lock().unwrap() = Some(Box::new(move |_| ending.store(false, Ordering::SeqCst)));
+        let http = linear(renewed);
+        let (endings, mut found) = futures::channel::mpsc::unbounded();
+        let alive = live.clone();
+        let t = LinearTokens::new(s, http.clone(), store.clone(), 6, never())
+            .with_live(Arc::new(move || alive.load(Ordering::SeqCst)))
+            .reporting_to(endings);
+        assert!(!futures::executor::block_on(t.try_refresh()).unwrap());
+        assert_eq!(http.requests.load(Ordering::SeqCst), 0, "Linear never got the refresh token");
+        assert_eq!(t.last_refresh().1, Some(Refresh::Gone));
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        drop(t);
+        assert_eq!(next_ending(&mut found), None, "the app ended it: nothing said");
+    }
+
+    /// Linear unreachable: every request fails before an answer.
+    struct Offline;
+
+    impl HttpClient for Offline {
+        fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+            None
+        }
+        fn proxy(&self) -> Option<&http_client::Url> {
+            None
+        }
+        fn send(&self, _: Request<AsyncBody>) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+            async { Err(anyhow::anyhow!("offline")) }.boxed()
+        }
+    }
+
+    #[test]
+    fn a_session_with_no_refresh_token_ends_only_when_linear_refuses_its_token() {
+        // Within Zed's 30 s margin, and offline: the token is still offered,
+        // nothing is said, and the entry stays.
+        let mut s = session(None, "a1");
+        s.tokens.expires_at = Some(SystemTime::now() + Duration::from_secs(10));
+        let store = FakeStore::holding(Some(s.clone()));
+        let (endings, mut found) = futures::channel::mpsc::unbounded();
+        let t = Arc::new(LinearTokens::new(s.clone(), linear(renewed), store.clone(), 5, never()).reporting_to(endings));
+        assert_eq!(t.access_token().as_deref(), Some("a1"), "offered until Linear refuses it");
+        let offline: Arc<dyn HttpClient> = Arc::new(Offline);
+        assert!(futures::executor::block_on(zed_send(&t, &offline)).is_err());
+        // Even a renewal asked for anyway (nothing to renew with) says nothing.
+        assert!(!futures::executor::block_on(t.try_refresh()).unwrap());
+        assert_eq!(t.last_refresh().1, Some(Refresh::NoRefreshToken(SessionKey::of(&s))));
+        drop(t);
+        assert_eq!(next_ending(&mut found), None);
+        // Past its expiry, still offered: only Linear refusing it ends it.
+        let mut s = session(None, "a1");
+        s.tokens.expires_at = Some(SystemTime::now() - Duration::from_secs(60));
+        let store = FakeStore::holding(Some(s.clone()));
+        let http = linear_mcp(renewed, |bearer| if bearer == Some("a1") { 401 } else { 200 });
+        let (endings, mut found) = futures::channel::mpsc::unbounded();
+        let t = Arc::new(LinearTokens::new(s.clone(), http.clone(), store, 5, never()).reporting_to(endings));
+        let inner = Arc::new(ZedTransport { tokens: t.clone(), http: http.clone(), challenge: Mutex::new(None) });
+        let transport = Reporting::new(inner, t, on_a_thread());
+        assert!(futures::executor::block_on(transport.send("{}".into())).is_err());
+        let ending = next_ending(&mut found).expect("Linear refused the token");
+        assert_eq!(ending.reason, "Linear refused the sign-in and it can't be renewed");
+        assert_eq!(ending.rejected, Some(Refused::of(SessionKey::of(&s))));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1, "its token went to Linear");
+        assert_eq!(http.requests.load(Ordering::SeqCst), 0, "no token request");
+        drop(transport);
+        assert_eq!(next_ending(&mut found), None, "said once");
     }
 }
