@@ -5,7 +5,7 @@ use super::super::*;
 use super::{modal_button, modal_control, toggled};
 use gpui::SharedString;
 use crate::workspace::factory::{NewTaskPrimary, NewTaskStep, new_task_primary, shown_new_task_step};
-use crate::workspace::linear::Picked;
+use crate::workspace::linear::{Picked, TicketBody, ticket_body};
 
 impl HarnessWorkspace {
     /// Push `feat/{slug}` into the branch field placeholder when the name changes.
@@ -699,12 +699,12 @@ impl HarnessWorkspace {
     /// the factory label). ↑/↓ move through them and Enter picks one.
     fn render_new_task_ticket(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A Linear sign-in that is gone is said here even with no source
-        // left, so the section never disappears and takes the warning along.
+        // left, so the section never disappears and takes the warning along,
+        // and a picked ticket stays in view with its ✕ (it goes with the
+        // task on submit).
         let warning = self.linear.warning();
-        if !self.ticket_sources() && warning.is_none() {
-            return None;
-        }
         let dialog = self.new_task.as_ref()?;
+        let body = ticket_body(self.ticket_sources(), warning.is_some(), dialog.picked.is_some())?;
         let loading = self.linear.loading || self.github.loading;
         let label = div()
             .flex()
@@ -745,9 +745,9 @@ impl HarnessWorkspace {
                             })),
                     ),
             );
-            if !self.ticket_sources() {
-                return Some(col.into_any_element());
-            }
+        }
+        if body == TicketBody::Warning {
+            return Some(col.into_any_element());
         }
         // `owner/` only tells issues apart when they come from several repos.
         let full_repo = self.github_repo_dirs().len() > 1;

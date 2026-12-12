@@ -622,7 +622,9 @@ impl HarnessWorkspace {
                 );
 
             // ---- Linear: sign in, and the label New Task lists ---------------
-            let signed_in = self.linear.signed_in == Some(true);
+            // A saved sign-in that can't be read right now is kept, but shown
+            // as the warning, with Sign in to replace it.
+            let signed_in = self.linear.signed_in == Some(true) && self.linear.unreadable.is_none();
             // A sign-in that is gone says why, not just "Not signed in".
             let warning = self.linear.warning();
             let (status, action) = if self.linear.signing_in {

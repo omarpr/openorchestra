@@ -606,6 +606,12 @@ impl LinearTokens {
         match self.store.load().await {
             Ok(None) => {
                 self.retire();
+                // Said here, not left to the call that asked: it may have
+                // stopped waiting already (Zed's RPC timer), and then nothing
+                // else would say it. The app's own sign-out says nothing
+                // ([`Self::report`]), and its cleanup tells a sign-out
+                // elsewhere (no warning) from a removed entry (warned).
+                self.report(Some(Failure::SignedOut { reason: REMOVED_ELSEWHERE.to_string(), rejected: None }));
                 SavedCheck::Gone
             }
             Ok(Some(saved)) if SessionKey::of(&saved) != self.saved_key() => {
@@ -1189,6 +1195,20 @@ pub(crate) enum AfterRejection {
     Unreadable(String),
 }
 
+impl AfterRejection {
+    /// Whether the refusal its cleanup handled can be let go from memory
+    /// ([`Unrecorded`]): its session is removed, none is saved, or another
+    /// is; or, still saved, its ending is in the record on disk
+    /// (`recorded`). An entry that can't be read settles nothing.
+    pub(crate) fn settles(&self, recorded: bool) -> bool {
+        match self {
+            AfterRejection::Delete | AfterRejection::AlreadyGone | AfterRejection::Adopt => true,
+            AfterRejection::NotRemoved(..) => recorded,
+            AfterRejection::Unreadable(_) => false,
+        }
+    }
+}
+
 pub(crate) fn after_rejection(saved: &SavedRead, rejected: Option<&SessionKey>) -> AfterRejection {
     match saved {
         Err(e) => AfterRejection::Unreadable(e.clone()),
@@ -1248,14 +1268,17 @@ pub(crate) fn read_record(path: &Path) -> SignInRecord {
         .unwrap_or_default()
 }
 
-/// Write the record (private, and atomic: a temp file renamed).
-pub(crate) fn write_record(path: &Path, record: &SignInRecord) {
+/// Write the record (private, and atomic: a temp file renamed). A failure
+/// is logged and returned: an ending whose record wasn't written is kept
+/// in memory until one is ([`Unrecorded`]).
+pub(crate) fn write_record(path: &Path, record: &SignInRecord) -> Result<(), String> {
     let written = serde_json::to_vec_pretty(record)
         .map_err(std::io::Error::other)
         .and_then(|json| crate::state_files::write_private(path, &json));
-    if let Err(e) = written {
+    written.map_err(|e| {
         log::warn!("could not save {}: {e}", path.display());
-    }
+        e.to_string()
+    })
 }
 
 /// What the Keychain holds for the sign-in.
@@ -1394,6 +1417,46 @@ pub(crate) fn record_ending(
     };
     let new = SignInRecord { signed_in: true, ended: Some(ended.clone()) };
     ((new != *record).then_some(new), Some(ended), toast)
+}
+
+/// Record an ending in the record at `path` ([`record_ending`]; the
+/// caller holds the lock): the ending to show, whether to raise the toast,
+/// and whether the record on disk keeps it now. Not when it couldn't be
+/// written, nor when the user had signed out on purpose (no ending).
+pub(crate) fn record_ended(path: &Path, reason: &str, now: &str, refused: Option<&SessionKey>) -> (Option<Ended>, bool, bool) {
+    let record = read_record(path);
+    let (write, ended, toast) = record_ending(&record, reason, now, refused);
+    let recorded = ended.is_some() && write.is_none_or(|record| write_record(path, &record).is_ok());
+    (ended, toast, recorded)
+}
+
+/// The standing check's step under the lock, over the saved sign-in
+/// (`vault`) and the record at `path`: the endings `pending` holds that
+/// aren't recorded yet are recorded, and a refused session still saved is
+/// removed if it can be. Returns the saved sign-in as it is now, and
+/// whether `pending` is settled: its ending is on disk, its session is
+/// removed, or the session saved is another (or none). Never while the
+/// entry can't be read, nor while the refused session stays and its ending
+/// couldn't be written: then the endings stay in memory.
+pub(crate) async fn settle_pending(vault: &dyn Vault, path: &Path, pending: &[Unrecorded]) -> (SavedRead, bool) {
+    let mut saved = vault.read().await;
+    let read = saved.is_ok();
+    let on_disk = read_record(path);
+    let record = with_unrecorded(&on_disk, pending, &saved);
+    let recorded = record == on_disk || write_record(path, &record).is_ok();
+    let mut removed = false;
+    if let Ok(Some(session)) = &saved
+        && still_refused(&record, &SessionKey::of(session))
+    {
+        match vault.remove().await {
+            Ok(()) => {
+                removed = true;
+                saved = vault.read().await;
+            }
+            Err(e) => log::warn!("still couldn't forget the refused Linear sign-in: {e}"),
+        }
+    }
+    (saved, read && (recorded || removed))
 }
 
 /// The toast for a sign-in that ended (`also` adds what it cost).
@@ -1871,7 +1934,7 @@ mod tests {
             signed_in: true,
             ended: Some(Ended { reason: "Linear ended the sign-in (invalid_grant)".into(), at: NOW.into(), announced: true, refused: None }),
         };
-        write_record(&path, &record);
+        write_record(&path, &record).unwrap();
         assert_eq!(read_record(&path), record);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("token"), "{text}");
@@ -1881,7 +1944,7 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(read_record(&path), SignInRecord::default(), "corrupt");
         // A deliberate sign-out leaves no warning behind.
-        write_record(&path, &SignInRecord::signed_out());
+        write_record(&path, &SignInRecord::signed_out()).unwrap();
         assert_eq!(standing(&read_record(&path), &Keychain::Missing, NOW).0, Standing::SignedOut);
     }
 
@@ -3065,5 +3128,130 @@ mod tests {
         assert_eq!(http.requests.load(Ordering::SeqCst), 0, "no token request");
         drop(transport);
         assert_eq!(next_ending(&mut found), None, "said once");
+    }
+
+    // ---- Round 6: a sign-in found gone as a request leaves is said
+
+    /// [`FakeStore`] for a provider, its first load held until `gate` opens
+    /// (the Keychain slow to answer, or the app's thread busy).
+    struct GatedStore {
+        inner: Arc<FakeStore>,
+        gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl SessionStore for GatedStore {
+        fn renewing(&self) -> BoxFuture<'static, Result<RenewGuard, String>> {
+            self.inner.renewing()
+        }
+        fn load(&self) -> BoxFuture<'static, SavedRead> {
+            let gate = self.gate.lock().unwrap().take();
+            let inner = self.inner.clone();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.ok();
+                }
+                inner.read_now()
+            }
+            .boxed()
+        }
+        fn save_if(&self, expected: SessionKey, session: OAuthSession) -> BoxFuture<'static, Saved> {
+            self.inner.save_if(expected, session)
+        }
+    }
+
+    #[test]
+    fn a_sign_in_found_gone_as_a_request_leaves_is_said_after_the_call_gave_up() {
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let (open_gate, gate) = futures::channel::oneshot::channel();
+        let gated = Arc::new(GatedStore { inner: store.clone(), gate: Mutex::new(Some(gate)) });
+        let http = linear(renewed);
+        let (endings, mut found) = futures::channel::mpsc::unbounded();
+        let t = Arc::new(LinearTokens::new(s, http.clone(), gated, 8, never()).reporting_to(endings));
+        let inner = Arc::new(ZedTransport { tokens: t.clone(), http: http.clone(), challenge: Mutex::new(None) });
+        let transport = Reporting::new(inner, t.clone(), on_a_thread());
+        // The request waits for the saved-session check as it leaves.
+        let mut sending = transport.send("{}".into());
+        assert!(sending.as_mut().now_or_never().is_none());
+        // Zed's RPC timer fires first: the call and its connection go.
+        drop(sending);
+        drop(transport);
+        // The entry was removed outside the app meanwhile.
+        store.set(Ok(None));
+        open_gate.send(()).unwrap();
+        let ending = next_ending(&mut found).expect("said with no call waiting");
+        assert_eq!(ending, Ending { reason: REMOVED_ELSEWHERE.into(), rejected: None, epoch: 8 });
+        assert_eq!(http.calls.load(Ordering::SeqCst), 0, "nothing sent");
+        assert_eq!(t.access_token(), None, "retired");
+        drop(t);
+        assert_eq!(next_ending(&mut found), None, "said once");
+    }
+
+    // ---- Round 6: a refusal is kept until it is on disk or its session goes
+
+    #[test]
+    #[cfg(unix)]
+    fn a_refusal_stays_in_memory_while_neither_its_removal_nor_its_record_is_saved() {
+        let refused = session(Some("r1"), "a1");
+        let key = SessionKey::of(&refused);
+        let reason = "Linear ended the sign-in (invalid_grant)";
+        let store = FakeStore::holding(Some(refused.clone()));
+        store.refuse_removes.store(true, Ordering::SeqCst);
+        // The record says signed in, and can be read but not written (its
+        // folder is read-only).
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let stuck = dir.path().join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        let path = record_path(&stuck);
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(write_record(&path, &SignInRecord::signed_in()).is_err());
+        // The cleanup: the Keychain keeps the refused entry, and its ending
+        // can't be recorded. Said, but kept in memory.
+        let then = futures::executor::block_on(delete_if_refused(&*store, Some(&Refused::of(key.clone())), &read_record(&path)));
+        let AfterRejection::NotRemoved(_, still) = &then else { panic!("{then:?}") };
+        let (ended, toast, recorded) = record_ended(&path, reason, NOW, Some(still));
+        assert!(ended.is_some() && toast && !recorded, "said, not on disk");
+        assert!(!then.settles(recorded), "kept in memory");
+        assert_eq!(read_record(&path), SignInRecord::signed_in());
+        // Written: settled.
+        let good = record_path(dir.path());
+        write_record(&good, &SignInRecord::signed_in()).unwrap();
+        let (ended, toast, recorded) = record_ended(&good, reason, NOW, Some(still));
+        assert!(ended.is_some() && toast && recorded);
+        assert!(then.settles(recorded));
+        // Signed out on purpose meanwhile: no ending, nothing keeps it.
+        let out = record_path(&dir.path().join("out"));
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        write_record(&out, &SignInRecord::signed_out()).unwrap();
+        assert_eq!(record_ended(&out, reason, NOW, Some(still)), (None, false, false));
+        let pending = vec![Unrecorded {
+            refused: Refused::of(key.clone()),
+            ended: Ended { reason: reason.into(), at: NOW.into(), announced: true, refused: None },
+        }];
+        // A standing check: still neither removed nor recorded, so kept.
+        let (saved, settled) = futures::executor::block_on(settle_pending(&*store, &path, &pending));
+        assert!(!settled, "kept in memory");
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+        // It shows the ending (said already), and a new connection finds no
+        // session to use.
+        let record = with_unrecorded(&read_record(&path), &pending, &saved);
+        let (now, _) = standing(&record, &Keychain::of(&saved), "later");
+        assert!(matches!(now, Standing::Gone { ref ended, toast: false } if ended.reason == reason), "{now:?}");
+        assert!(matches!(usable(saved.clone(), &record), Ok(None)));
+        // Once the record can be written: on disk, so let go.
+        let (_, settled) = futures::executor::block_on(settle_pending(&*store, &good, &pending));
+        assert!(settled);
+        assert!(still_refused(&read_record(&good), &key));
+        // Once the removal works, with the record still failing: let go too.
+        store.refuse_removes.store(false, Ordering::SeqCst);
+        let (saved, settled) = futures::executor::block_on(settle_pending(&*store, &path, &pending));
+        assert!(settled && matches!(saved, Ok(None)));
+        // An entry that can't be read settles nothing.
+        let unreadable = FakeStore::reading(Err("locked".into()));
+        let (_, settled) = futures::executor::block_on(settle_pending(&*unreadable, &good, &pending));
+        assert!(!settled);
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
