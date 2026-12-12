@@ -445,9 +445,9 @@ be used after it ended:
   (`linear_signed_out`). A transport wrapper (`Reporting`) says a 401 to a
   token Linear had just issued when the connection gives up. The epoch
   check makes every repeat a no-op, and the record keeps the toast to one.
-  Limit: a 401 to a token Linear just issued is final only where the
-  transport gives up, so it is not said if the connection is dropped before
-  that send ends.
+  A 401 to a token Linear just issued is final only where the transport
+  gives up; the fourth review fixes below keep that send running when the
+  connection is dropped first.
 - **Nothing is sent after the app signs out or in again.** Each provider
   belongs to its sign-in's epoch. Once that ends, it offers no token and
   renews nothing, and the wrapped HTTP client refuses every request just
@@ -466,6 +466,40 @@ be used after it ended:
   cleanup records an ending, and never after a deliberate sign-out in either
   instance. An earlier sign-in's failure says "try again" only while signed
   in.
+
+#### Fourth code review fixes
+
+The fourth review found three more gaps:
+
+- **No connection opens while Sign out runs.** Sign out ends the epoch at
+  once, but the Keychain removal waits for the lock. A factory comment
+  flushed meanwhile connected again, read the old entry under the new
+  epoch and posted. Now no connection opens until every Sign out under way
+  finishes (`LinearState::conn_or`): the call answers as the sign-in the
+  Sign out ended, so its comment is settled as lost, never sent or held.
+  Once the Sign out finishes, connections open again: to find the entry
+  gone, or kept when the removal failed.
+- **A retry's 401 is followed after the call gave up.** `Reporting` runs
+  each send on its own task, bounded at 180 seconds (two renewals with
+  their lock waits, and the requests around them). When Zed's RPC times
+  out and drops the connection while the retry with a renewed token is
+  out, a 401 to it is still classified and said once. The epoch gate still
+  holds: once the sign-in ended, the retry is not sent and nothing is
+  said. A consequence: a timed-out call's request can still reach Linear
+  after the app said it failed. A timed-out call is a "try again" error,
+  never resent, so a comment is not doubled.
+- **A refused renewal that was never saved ends the saved sign-in it came
+  from.** When saving a renewal (A to B) fails, the provider keeps B in
+  memory and A stays saved. Linear refusing B used to name B alone, so the
+  cleanup took A for a newer sign-in and said the app was signed in again.
+  The provider now tracks renewals kept only in memory, and a refusal of
+  one carries A (`Refused::renewed_from`). Under the lock the cleanup
+  deletes A if it is still saved, keeps the ending with A's digest if the
+  Keychain won't let it go, and keeps only a genuinely newer sign-in.
+
+Not covered by these tests: the Sign out test drives `LinearState::conn_or`
+with a fake caller, not the real `linear_sign_out` and `linear_flush` with
+a held Keychain removal, as harness-app has no gpui test support.
 
 ### 2. Zed v1.32.0 (harness-app)
 
