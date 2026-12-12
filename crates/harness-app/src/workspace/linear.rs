@@ -984,6 +984,16 @@ impl LinearState {
         (toast, was != Some(true) && signed_in)
     }
 
+    /// A cleanup found another sign-in saved (another instance's) and the
+    /// next call uses it: signed in, with no warning from before (an
+    /// earlier failed read included).
+    fn adopted(&mut self) {
+        self.signed_in = Some(true);
+        self.note = None;
+        self.ended = None;
+        self.unreadable = None;
+    }
+
     /// Show an ending a cleanup recorded (`ended`, `toast` when it is said
     /// now; [`linear_auth::record_ending`]): the note to raise, with what it
     /// cost (`also`). No ending means the user signed out on purpose (here
@@ -995,7 +1005,9 @@ impl LinearState {
             Some(ended) => {
                 // Said already: only what it cost now.
                 let note = if toast { Some(linear_auth::ended_toast(&ended.reason, also)) } else { cost };
+                // Read whole under the lock: an earlier failed read is moot.
                 self.ended = Some(ended);
+                self.unreadable = None;
                 note
             }
             None => {
@@ -1897,8 +1909,7 @@ impl super::HarnessWorkspace {
                     Ok(AfterRejection::Adopt) => {
                         // Another instance's newer sign-in: the next call uses it.
                         log::info!("kept the Linear sign-in another instance saved");
-                        ws.linear.signed_in = Some(true);
-                        ws.linear.note = None;
+                        ws.linear.adopted();
                         if let Some(lost) = ws.linear_settle_comments(held, true, cx) {
                             ws.set_error_note(format!("Couldn't reach Linear: {lost} Try again."));
                         }
@@ -3208,5 +3219,30 @@ mod tests {
         assert_eq!(ticket_body(true, false, false), Some(TicketBody::Search));
         assert_eq!(ticket_body(false, true, false), Some(TicketBody::Warning));
         assert_eq!(ticket_body(false, false, false), None);
+    }
+
+    #[test]
+    fn a_failed_read_gives_way_to_what_a_later_read_finds() {
+        // A read fails while signed in; then Linear refuses the sign-in and
+        // its cleanup records why: the line names the refusal.
+        let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
+        linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
+        linear.end_sign_in();
+        let ended = linear_auth::Ended {
+            reason: "Linear ended the sign-in (invalid_grant)".into(),
+            at: "2026-12-11T23:14:32Z".into(),
+            announced: true,
+            refused: None,
+        };
+        assert!(linear.show_ending(Some(ended), true, None).is_some());
+        assert_eq!(linear.warning().as_deref(), Some("Signed out of Linear (Linear ended the sign-in (invalid_grant))."));
+        assert_eq!(linear.unreadable, None);
+        // Or the cleanup finds another instance's sign-in: signed in, and
+        // no warning.
+        let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
+        linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
+        linear.end_sign_in();
+        linear.adopted();
+        assert_eq!((linear.signed_in, linear.warning()), (Some(true), None));
     }
 }
