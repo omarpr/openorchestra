@@ -18,7 +18,7 @@ Unreleased is empty.
 
 ### Fixed
 
-- The app now tells you when you're signed out of Linear, however it happened. A toast says so once, with the reason. New Task shows a warning with a **Sign in with Linear** button, even when gh isn't set up. Settings → Factory names the reason and when it happened. It also stops dropping your sign-in when Linear can't be reached or a renewal fails for a passing reason. Only Linear ending the sign-in signs you out, and a newer sign-in saved by another openOrchestra instance is kept.
+- The app now tells you when you're signed out of Linear, however it happened. A toast says so once, with the reason. New Task shows a warning with a **Sign in with Linear** button, even when gh isn't set up. Settings → Factory names the reason and when it happened. It also stops dropping your sign-in when Linear can't be reached or a renewal fails for a passing reason. Only Linear ending the sign-in signs you out, and a newer sign-in saved by another openOrchestra instance is kept. Signing out in one instance also stops the other from using the sign-in, and a factory comment Linear refused during a renewal elsewhere is sent again.
 
 ## 1.13.0 - 2026-12-11
 

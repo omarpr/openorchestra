@@ -651,9 +651,13 @@ impl HarnessWorkspace {
                         .text_color(if warning.is_some() && !signed_in { hx.amber } else { hx.tx0 })
                         .child(status),
                 );
-            // A sign-in that is gone also offers Sign out, which clears the
-            // warning without signing in again.
-            let sign_out_too = !signed_in && !self.linear.signing_in && warning.is_some();
+            // A sign-in that ended also offers Sign out, which clears the
+            // warning without signing in again. Not for an entry that can't
+            // be read: only signing in again replaces it.
+            let sign_out_too = !signed_in
+                && !self.linear.signing_in
+                && self.linear.unreadable.is_none()
+                && self.linear.ended.is_some();
             let buttons = action
                 .map(|action| (action, "linear-sign-in-out", signed_in))
                 .into_iter()

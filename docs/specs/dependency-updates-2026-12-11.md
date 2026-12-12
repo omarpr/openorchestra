@@ -337,6 +337,45 @@ Tests (in `workspace/linear.rs`, next to the existing fakes):
 - the existing `a_refresh_from_before_sign_out_is_not_saved` and
   `an_invalid_token_signs_out` tests still pass, adapted to the new types.
 
+#### Code review fixes
+
+The first review found races the in-process epoch couldn't cover. The fixes:
+
+- **One lock for every change to the saved sign-in.** A file lock,
+  `~/.openorchestra/linear-sign-in.lock` (`std::fs::File::try_lock`, waited
+  for on a timer, given up after about 20 seconds), is taken by sign-in
+  (entry and record), Sign out (entry and record), the cleanup after a
+  rejection (compare and delete), saving a renewal (compare and save) and
+  the launch or New Task check (entry read and record write). Each holder
+  opens the file itself, so tasks of one process exclude each other too.
+  Builds from before it don't take it. The lock is never held across a call
+  to Linear or the browser.
+- **A renewal is saved only over the sign-in it renewed.** Anything else
+  saved there (another instance's renewal or sign-in) is taken instead; no
+  entry means signed out elsewhere, so nothing is saved and the provider is
+  retired. A renewal that couldn't be saved is kept in memory, and the older
+  saved one isn't mistaken for another instance's.
+- **Failures are classified by the bearer Linear refused.** The transport's
+  HTTP client is wrapped so each 401 tells the provider which bearer it
+  refused. Only a 401 to a token Linear's token endpoint just issued to this
+  provider (still its current one) signs out after a renewal. A 401 to a
+  starting or adopted token, or to a request with none, is "try again". An
+  adopted session that has expired is renewed in the same step.
+- **A token-endpoint error is a rejection only on a 4xx.** The status is
+  kept (Zed's helper drops it). The reason names the status and a checked
+  OAuth code, never the body, the description or a token.
+- **Each call first checks the saved sign-in.** None: nothing is sent, the
+  provider is retired and the user is told. Another one: it is used.
+- **`tools/list` and the label colors** classify a 401 like any call.
+- **A factory comment** refused with a 401 is sent again once when the
+  cleanup finds another instance's sign-in (or a newer one here).
+- **Sign out never deletes an entry it can't read**, and Settings offers
+  Sign out beside the warning only for a sign-in that ended.
+
+Limits: the check before a call can't be atomic with Linear's answer, and a
+401 is tied to its bearer, not to its call, so two calls on one connection
+can still see each other's 401.
+
 ### 2. Zed v1.32.0 (harness-app)
 
 Files: `crates/harness-app/Cargo.toml`, `crates/harness-app/Cargo.lock`,
