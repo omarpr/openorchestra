@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- The editor and terminal are built on Zed v1.32.0 (from v1.31.0), and the app's other dependencies are updated to their latest compatible releases. The updates retire two quick-xml security exceptions, since the affected copies are gone.
+
 ### Fixed
 
 - The app now tells you when you're signed out of Linear, however it happened. A toast says so once, with the reason. New Task shows a warning with a **Sign in with Linear** button, even when gh isn't set up. Settings → Factory names the reason and when it happened. It also stops dropping your sign-in when Linear can't be reached or a renewal fails for a passing reason. Only Linear ending the sign-in signs you out, and a newer sign-in saved by another openOrchestra instance is kept.
