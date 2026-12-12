@@ -364,11 +364,14 @@ The first review found races the in-process epoch couldn't cover. The fixes:
 - **A token-endpoint error is a rejection only on a 4xx.** The status is
   kept (Zed's helper drops it). The reason names the status and a checked
   OAuth code, never the body, the description or a token.
-- **Each call first checks the saved sign-in.** None: nothing is sent, the
-  provider is retired and the user is told. Another one: it is used.
+- **Each call first checks the saved sign-in**, and so does a connect that
+  reuses the provider. None: nothing is sent, the provider is retired and
+  the user is told. Another one: it is used.
 - **`tools/list` and the label colors** classify a 401 like any call.
-- **A factory comment** refused with a 401 is sent again once when the
-  cleanup finds another instance's sign-in (or a newer one here).
+- **Factory comments** refused with a 401 wait for the cleanup under way
+  (every one that sign-out stopped, not just the first). Each is sent again
+  once if the sign-in turns out to be fine, else named as lost. The cleanup
+  holds the lock until the record is written.
 - **Sign out never deletes an entry it can't read**, and Settings offers
   Sign out beside the warning only for a sign-in that ended.
 
