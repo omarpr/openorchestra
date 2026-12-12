@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::linear_auth::{
     self, AfterRejection, CredentialLock, Deliveries, Delivery, Detached, Ending, Failure, LinearTokens, Mark,
-    RenewGuard, Reporting, Saved, SavedCheck, SavedRead, SessionKey, SessionStore, Vault, Watched,
+    Refused, RenewGuard, Reporting, Saved, SavedCheck, SavedRead, SessionKey, SessionStore, Vault, Watched,
 };
 
 /// The credential entry holding the app's Linear sign-in (an
@@ -60,7 +60,7 @@ const LABEL_LIMIT: u32 = 250;
 pub(crate) struct SignOut {
     pub(crate) reason: String,
     pub(crate) epoch: u64,
-    pub(crate) rejected: Option<SessionKey>,
+    pub(crate) rejected: Option<Refused>,
     pub(crate) unsent: bool,
 }
 
@@ -497,7 +497,7 @@ pub(crate) async fn connect(
     // refused, and each call whether Linear took it.
     let deliveries = Arc::new(Deliveries::default());
     let watched: Arc<dyn http_client::HttpClient> = Arc::new(Watched::new(http, tokens.clone(), deliveries.clone()));
-    // Renewals run on their own tasks: a call timing out, or its
+    // Renewals and sends run on their own tasks: a call timing out, or its
     // connection dropped, never stops one halfway.
     let executor = cx.background_executor().clone();
     let spawn: linear_auth::Spawn = Arc::new(move |renewal| executor.spawn(renewal).detach());
@@ -506,10 +506,10 @@ pub(crate) async fn connect(
         linear::SERVER.to_string(),
         Default::default(),
         cx.background_executor().clone(),
-        Some(Arc::new(Detached::new(tokens.clone(), spawn))),
+        Some(Arc::new(Detached::new(tokens.clone(), spawn.clone()))),
     );
     // Gives up on a 401: said whether or not a call still waits.
-    let transport = Reporting::new(Arc::new(transport), tokens.clone());
+    let transport = Reporting::new(Arc::new(transport), tokens.clone(), spawn);
     let server = Arc::new(ContextServer::new_with_timeout(
         ContextServerId("linear".into()),
         Arc::new(transport),
@@ -545,7 +545,7 @@ fn refused_ending(record: &linear_auth::SignInRecord, session: &OAuthSession) ->
         return None;
     }
     let reason = record.ended.as_ref().map(|e| e.reason.clone()).unwrap_or_default();
-    Some(SignOut { reason, epoch: 0, rejected: Some(key), unsent: true })
+    Some(SignOut { reason, epoch: 0, rejected: Some(Refused::of(key)), unsent: true })
 }
 
 /// The dynamic client registration this app sends: Zed's, named
@@ -748,6 +748,11 @@ pub(crate) struct LinearState {
     /// Where the token providers say an ending they found
     /// ([`HarnessWorkspace::linear_endings`]).
     endings: Option<futures::channel::mpsc::UnboundedSender<Ending>>,
+    /// **Sign out**s under way, and the sign-in the last one ended. Until
+    /// they finish no connection is opened: the entry may still be there to
+    /// read, and a provider made from it would belong to the new sign-in.
+    signing_out: u32,
+    signed_out: u64,
 }
 
 impl LinearState {
@@ -760,13 +765,45 @@ impl LinearState {
     }
 
     /// **Sign out** began: no refresh begun before it is saved after it, no
-    /// call reuses the old connection, and a comment the old sign-in
-    /// stopped meanwhile is not sent again ([`comment_fate`]) while the
-    /// entry is still being removed.
+    /// call reuses the old connection or opens a new one until it finishes
+    /// ([`Self::finish_sign_out`]), and a comment the old sign-in stopped
+    /// meanwhile is not sent again ([`comment_fate`]) while the entry is
+    /// still being removed.
     fn begin_sign_out(&mut self) {
+        self.signed_out = self.epoch.current();
+        self.signing_out += 1;
         self.epoch.end();
         self.drop_sign_in();
         self.signed_in = Some(false);
+    }
+
+    /// A **Sign out** finished, removing the entry or not: connections may
+    /// open again once none is under way.
+    fn finish_sign_out(&mut self) {
+        self.signing_out = self.signing_out.saturating_sub(1);
+    }
+
+    /// The connection a call uses: the kept one, else the connect under
+    /// way, else a new one (`connect`). None while a **Sign out** is under
+    /// way: the call answers as the sign-in it ended, so nothing reaches
+    /// Linear and a factory comment is settled without being sent.
+    fn conn_or(
+        &mut self,
+        connect: impl FnOnce() -> Shared<gpui::Task<Result<LinearConn, LinearError>>>,
+    ) -> Shared<gpui::Task<Result<LinearConn, LinearError>>> {
+        if self.signing_out > 0 {
+            let ended = SignOut { reason: ENDED_HERE.to_string(), epoch: self.signed_out, rejected: None, unsent: true };
+            return gpui::Task::ready(Err(LinearError::SignedOut(ended))).shared();
+        }
+        if let Some(conn) = self.conn.clone() {
+            return gpui::Task::ready(Ok(conn)).shared();
+        }
+        if let Some(connecting) = self.connecting.clone().filter(|c| c.peek().is_none()) {
+            return connecting;
+        }
+        let connecting = connect();
+        self.connecting = Some(connecting.clone());
+        connecting
     }
 
     /// A sign-in failure ended the current sign-in: its connection and
@@ -991,23 +1028,17 @@ pub(crate) fn step_highlight(current: usize, len: usize, down: bool) -> usize {
 
 
 impl super::HarnessWorkspace {
-    /// The connection to use: the kept one, else the connect under way,
-    /// else a new one. A connect keeps its connection and provider for the
-    /// sign-in it began under.
+    /// The connection to use ([`LinearState::conn_or`]): none while a
+    /// **Sign out** is under way. A connect keeps its connection and
+    /// provider for the sign-in it began under.
     fn linear_conn(&mut self, cx: &mut gpui::Context<Self>) -> Shared<gpui::Task<Result<LinearConn, LinearError>>> {
-        if let Some(conn) = self.linear.conn.clone() {
-            return gpui::Task::ready(Ok(conn)).shared();
-        }
-        if let Some(connecting) = self.linear.connecting.clone().filter(|c| c.peek().is_none()) {
-            return connecting;
-        }
         let epoch = self.linear.epoch.clone();
         let connected = epoch.current();
         let tokens = self.linear.tokens.clone();
         let data_dir = self.data_dir.clone();
         let endings = self.linear_endings(cx);
-        let connecting = cx
-            .spawn(async move |ws, cx| {
+        self.linear.conn_or(|| {
+            cx.spawn(async move |ws, cx| {
                 let (tokens, result) = connect(tokens, epoch, data_dir, endings, cx).await;
                 ws.update(cx, |ws, _| {
                     if ws.linear.epoch.is_current(connected) {
@@ -1022,9 +1053,8 @@ impl super::HarnessWorkspace {
                 .ok();
                 result
             })
-            .shared();
-        self.linear.connecting = Some(connecting.clone());
-        connecting
+            .shared()
+        })
     }
 
     /// Where the token providers say an ending they found, whether or not a
@@ -1210,6 +1240,7 @@ impl super::HarnessWorkspace {
                 Err(e) => Err(format!("Could not sign out of Linear: {e}")),
             };
             ws.update(cx, |ws, cx| {
+                ws.linear.finish_sign_out();
                 ws.linear.signed_in = Some(false);
                 match result {
                     Ok(()) => {
@@ -1682,15 +1713,15 @@ impl super::HarnessWorkspace {
                     }
                     Ok(AfterRejection::Delete | AfterRejection::AlreadyGone) => {
                         let lost = ws.linear_settle_comments(held, false, cx);
-                        ws.linear_ended(&out.reason, out.rejected.as_ref(), lost.as_deref());
+                        ws.linear_ended(&out.reason, out.rejected.as_ref().map(|r| &r.key), lost.as_deref());
                     }
-                    // Still saved: recorded with its digest, so the warning
-                    // stays while it is there (the standing check tries to
-                    // remove it again).
-                    Ok(AfterRejection::NotRemoved(e)) => {
+                    // Still saved: recorded with the digest of the session
+                    // still there, so the warning stays while it is (the
+                    // standing check tries to remove it again).
+                    Ok(AfterRejection::NotRemoved(e, still)) => {
                         log::warn!("the refused Linear sign-in is still in the Keychain ({e})");
                         let lost = ws.linear_settle_comments(held, false, cx);
-                        ws.linear_ended(&out.reason, out.rejected.as_ref(), lost.as_deref());
+                        ws.linear_ended(&out.reason, Some(&still), lost.as_deref());
                     }
                     // The other instance held the lock too long: nothing was
                     // deleted or recorded, but this app stops using it.
@@ -2420,6 +2451,57 @@ mod tests {
         assert_eq!(comment_fate(linear.cleanups > 0, linear.signed_in == Some(true), &comment), Fate::Lost);
     }
 
+    /// A comment posted as [`HarnessWorkspace::linear_post_comment`] does,
+    /// over the connection `linear` gives it ([`LinearState::conn_or`]);
+    /// `opened` counts the connections opened, each over `linear_server`.
+    fn post_comment(
+        linear: &mut LinearState,
+        linear_server: &Arc<FakeCaller>,
+        opened: &std::cell::Cell<u32>,
+    ) -> Result<(), LinearError> {
+        let conn = linear.conn_or(|| {
+            opened.set(opened.get() + 1);
+            let conn = LinearConn::new(linear_server.clone(), ALL.iter().map(|t| t.to_string()).collect());
+            gpui::Task::ready(Ok(conn)).shared()
+        });
+        futures::executor::block_on(async {
+            let conn = conn.await?;
+            conn.comment("id-MIN-5", "Run started.").await
+        })
+    }
+
+    #[test]
+    fn a_factory_comment_during_sign_out_never_reaches_linear() {
+        let linear_server = Arc::new(FakeCaller { answers: vec![("save_comment", text(json!({})))], calls: Mutex::new(Vec::new()) });
+        let opened = std::cell::Cell::new(0);
+        let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
+        // Sign out: the Keychain entry is still there while its removal waits
+        // (for the lock, or the Keychain).
+        linear.begin_sign_out();
+        // A factory event arrives and its comment is flushed: no connection
+        // opens, so nothing reaches Linear, with the old token or any other.
+        let posted = post_comment(&mut linear, &linear_server, &opened);
+        assert_eq!(opened.get(), 0, "no connection opened");
+        assert!(linear_server.calls.lock().unwrap().is_empty(), "no request left the app");
+        // It answers as the sign-in the Sign out ended, so the comment is
+        // settled without being sent (lost, and said), never held for later.
+        let Err(LinearError::SignedOut(out)) = posted else { panic!("{posted:?}") };
+        assert!(!linear.epoch.is_current(out.epoch));
+        assert_eq!(linear.failed(LinearError::SignedOut(out)), None, "no ending to handle");
+        let comment = stopped("MIN-5", false);
+        assert_eq!(comment_fate(linear.cleanups > 0, linear.signed_in == Some(true), &comment), Fate::Lost);
+        // Even when a standing check reads the entry meanwhile and says
+        // signed in, a resend is stopped the same way.
+        linear.signed_in = Some(true);
+        assert!(post_comment(&mut linear, &linear_server, &opened).is_err());
+        assert_eq!((opened.get(), linear_server.calls.lock().unwrap().len()), (0, 0));
+        // The Sign out finished: the next comment connects (to find the
+        // sign-in gone, or kept when the removal failed).
+        linear.finish_sign_out();
+        assert_eq!(post_comment(&mut linear, &linear_server, &opened), Ok(()));
+        assert_eq!((opened.get(), linear_server.calls.lock().unwrap().len()), (1, 1));
+    }
+
     #[test]
     fn a_connect_never_uses_a_refused_session_the_keychain_kept() {
         let refused = session("r1", "a1");
@@ -2430,7 +2512,7 @@ mod tests {
         // Still ended, naming the session, so its cleanup removes it (never
         // takes it for another instance's sign-in).
         let out = refused_ending(&record, &refused).expect("still refused");
-        assert_eq!((out.reason.as_str(), out.rejected), (reason, Some(key)));
+        assert_eq!((out.reason.as_str(), out.rejected), (reason, Some(Refused::of(key))));
         // Any other session is used.
         assert_eq!(refused_ending(&record, &session("r2", "a2")), None);
         assert_eq!(refused_ending(&linear_auth::SignInRecord::signed_in(), &refused), None);
