@@ -540,6 +540,44 @@ Not covered by these tests: the queued connect is tested through
 the real `connect`, `linear_signed_out` and `linear_check_signed_in` with a
 held lock, as harness-app has no gpui test support.
 
+#### Sixth code review fixes
+
+- **A Keychain read that fails while signed in keeps the sign-in.** The
+  standing check took `Unreadable` for an ending, which ended the epoch,
+  so a renewal Linear had already rotated was dropped instead of saved
+  (`KeychainStore`'s save saw a superseded sign-in). Now the epoch, the
+  provider and the renewal stay (`LinearState::apply_standing`), and the
+  renewal saves only after it compares the saved entry under the lock
+  (`save_renewal`). New Task and Settings show "Couldn't read the Linear
+  sign-in from the Keychain" while it lasts, with Sign in to replace it.
+- **A missing entry found as a request leaves is said.** When
+  `Watched::send` was still waiting for its saved-session check as Zed's
+  RPC timer fired, nothing said the ending. `check_saved` now reports it
+  when it retires the provider on a missing entry. The epoch guard keeps
+  the app's own sign-out quiet, and the cleanup's record check tells a
+  sign-out elsewhere (no warning) from a removed entry (warned).
+- **A refusal stays in memory until it is on disk or its session is
+  gone.** `write_record` returns its result. A cleanup whose removal
+  failed lets the refusal go only once its record is written
+  (`record_ended`, `AfterRejection::settles`). The same goes for its merge
+  of earlier endings and for the standing check (`settle_pending`). The
+  standing shown merges the endings still in memory, so a failed write
+  never shows the refused session as signed in.
+- **A sign-out elsewhere clears an old warning here.** A cleanup that
+  finds no ending in the record clears the shown ending and the unreadable
+  warning (`LinearState::show_ending`), and keeps the note about a comment
+  it stopped.
+- **A picked ticket stays in New Task.** With the sign-in gone and gh not
+  ready, the Ticket section drew only the warning, hiding a ticket that
+  still goes with the task. It now draws the picked card and its ✕, and
+  hides only the search (`ticket_body`).
+
+Not covered by these tests: the standing and cleanup steps are tested
+through `LinearState`, `settle_pending`, `record_ended` and `save_renewal`,
+not the real `linear_check_signed_in` and `linear_signed_out` with a held
+Keychain, and the Ticket section through `ticket_body`, not a rendered
+dialog, as harness-app has no gpui test support.
+
 ### 2. Zed v1.32.0 (harness-app)
 
 Files: `crates/harness-app/Cargo.toml`, `crates/harness-app/Cargo.lock`,
