@@ -159,8 +159,10 @@ pub(crate) fn renew_lock_path(data_dir: &Path) -> PathBuf {
 }
 
 /// How long a renewal waits for Linear's token endpoint while it holds the
-/// renewal lock: well under the 20 seconds another waits for that lock.
-pub(crate) const RENEW_DEADLINE: Duration = Duration::from_secs(12);
+/// renewal lock: as long as any call to Linear, since giving up after
+/// Linear rotated the token loses the sign-in. Another renewal waiting
+/// longer than its 20 seconds for the lock is only "try again".
+pub(crate) const RENEW_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The lock every change to the saved sign-in (and the record) takes, in
 /// this process and the other instance, so a compare and the change it
@@ -717,6 +719,10 @@ pub(crate) struct Deliveries {
     watches: Mutex<std::collections::HashMap<u64, WatchedCall>>,
 }
 
+/// A request that couldn't be matched to a watched call: never answered,
+/// so every call watched then is [`Delivery::Unsure`].
+const UNMATCHED: &str = "unmatched";
+
 struct WatchedCall {
     params: serde_json::Value,
     sends: std::collections::HashMap<String, Option<u16>>,
@@ -745,28 +751,42 @@ impl Deliveries {
         }
     }
 
-    /// A request is going out with `body`: the watched calls it carries,
-    /// and its JSON-RPC id.
-    fn sending(&self, body: &[u8]) -> Option<(Vec<u64>, String)> {
+    /// A request is going out with `body` (`None` when it can't be read):
+    /// the watched calls it carries, and its JSON-RPC id. A request that
+    /// might carry one but can't be matched makes every watched call
+    /// [`Delivery::Unsure`], so a mismatch never leads to a resend.
+    fn sending(&self, body: Option<&[u8]>) -> Option<(Vec<u64>, String)> {
         let mut watches = self.watches.lock().unwrap();
         if watches.is_empty() {
             return None;
         }
-        let message: serde_json::Value = serde_json::from_slice(body).ok()?;
-        if message.get("method").and_then(|m| m.as_str()) != Some("tools/call") {
+        let message = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+        let method = message.as_ref().map(|m| m.get("method").and_then(|m| m.as_str()));
+        // A message that is surely no tool call (a notification, the tool list).
+        if matches!(method, Some(Some(method)) if method != "tools/call") {
             return None;
         }
-        let rpc_id = message.get("id")?.to_string();
-        let params = message.get("params")?;
-        let carried: Vec<u64> = watches
-            .iter_mut()
-            .filter(|(_, call)| call.params == *params)
-            .map(|(id, call)| {
-                call.sends.insert(rpc_id.clone(), None);
-                *id
-            })
-            .collect();
-        (!carried.is_empty()).then_some((carried, rpc_id))
+        let call = message.as_ref().and_then(|m| Some((m.get("id")?.to_string(), m.get("params")?)));
+        let carried: Vec<u64> = match call {
+            Some((ref rpc_id, params)) => watches
+                .iter_mut()
+                .filter(|(_, call)| call.params == *params)
+                .map(|(id, call)| {
+                    call.sends.insert(rpc_id.clone(), None);
+                    *id
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        match call {
+            Some((rpc_id, _)) if !carried.is_empty() => Some((carried, rpc_id)),
+            _ => {
+                for call in watches.values_mut() {
+                    call.sends.insert(UNMATCHED.to_string(), None);
+                }
+                None
+            }
+        }
     }
 
     /// Linear answered `status` to request `rpc_id` carrying `carried`.
@@ -798,8 +818,9 @@ impl HttpClient for Watched {
             .map(str::to_string);
         // Zed's transport sends each message as bytes in memory.
         let carried = match &req.body().0 {
-            http_client::Inner::Bytes(bytes) => self.deliveries.sending(bytes.get_ref()),
-            _ => None,
+            http_client::Inner::Bytes(bytes) => self.deliveries.sending(Some(bytes.get_ref())),
+            http_client::Inner::Empty => None,
+            _ => self.deliveries.sending(None),
         };
         let sent = self.inner.send(req);
         let tokens = self.tokens.clone();
@@ -1288,7 +1309,7 @@ mod tests {
         let fired: Sleep = Arc::new(|_| futures::future::ready(()).boxed());
         let t = Arc::new(LinearTokens::new(s, http, store.clone(), 1, fired));
         assert!(!futures::executor::block_on(t.try_refresh()).unwrap());
-        assert_eq!(t.last_refresh().1, Some(Refresh::Transient("Linear didn't answer within 12 seconds".into())));
+        assert_eq!(t.last_refresh().1, Some(Refresh::Transient("Linear didn't answer within 30 seconds".into())));
         assert_eq!(store.saves.load(Ordering::SeqCst) + store.removes.load(Ordering::SeqCst), 0);
     }
 
@@ -1375,12 +1396,15 @@ mod tests {
         };
         // The comment was accepted; then another request got the final 401
         // and Zed failed every call waiting: Linear may have taken it.
+        // (Every call is watched, as McpCaller watches each.)
         let deliveries = Arc::new(Deliveries::default());
         let watch = deliveries.watch(comment.clone());
+        let searching = deliveries.watch(search.clone());
         send(&deliveries, tool_call(5, &comment, "ok"));
         send(&deliveries, tool_call(6, &search, "bad"));
         send(&deliveries, tool_call(6, &search, "bad"));
         assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        assert_eq!(deliveries.finish(searching), Delivery::Refused);
         // Refused, and refused again after the renewal: not taken.
         let watch = deliveries.watch(comment.clone());
         send(&deliveries, tool_call(7, &comment, "bad"));
@@ -1393,8 +1417,10 @@ mod tests {
         assert_eq!(deliveries.finish(watch), Delivery::Unsure);
         // Never sent (the connection died first).
         let watch = deliveries.watch(comment.clone());
+        let searching = deliveries.watch(search.clone());
         send(&deliveries, tool_call(9, &search, "bad"));
         assert_eq!(deliveries.finish(watch), Delivery::Unsent);
+        deliveries.finish(searching);
         // Two calls with the same body: either request may be either's.
         let first = deliveries.watch(comment.clone());
         let second = deliveries.watch(comment.clone());
@@ -1415,8 +1441,41 @@ mod tests {
         let watch = deliveries.watch(serde_json::to_value(&params).unwrap());
         // As Zed's client writes a request.
         let request = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params});
-        let carried = deliveries.sending(&serde_json::to_vec(&request).unwrap());
+        let carried = deliveries.sending(Some(&serde_json::to_vec(&request).unwrap()));
         assert_eq!(carried, Some((vec![watch], "3".to_string())));
+    }
+
+    #[test]
+    fn a_request_that_cant_be_matched_makes_every_watched_call_unsure() {
+        let comment = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "u1", "body": "Run started."}});
+        let call = |params: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": params}))
+                .unwrap()
+        };
+        // A tool call matching no watch (the params as sent differ, or a
+        // timed-out call is sent late): never taken for "unsent".
+        let deliveries = Deliveries::default();
+        let watch = deliveries.watch(comment.clone());
+        let other = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "u1", "body": "Run started!"}});
+        assert_eq!(deliveries.sending(Some(&call(other))), None);
+        assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        // A body that can't be read.
+        let watch = deliveries.watch(comment.clone());
+        assert_eq!(deliveries.sending(None), None);
+        assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        let watch = deliveries.watch(comment.clone());
+        assert_eq!(deliveries.sending(Some(b"not json")), None);
+        assert_eq!(deliveries.finish(watch), Delivery::Unsure);
+        // Messages that are surely no tool call change nothing.
+        let watch = deliveries.watch(comment);
+        let listed = serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"});
+        assert_eq!(deliveries.sending(Some(&serde_json::to_vec(&listed).unwrap())), None);
+        let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}});
+        assert_eq!(deliveries.sending(Some(&serde_json::to_vec(&note).unwrap())), None);
+        assert_eq!(deliveries.finish(watch), Delivery::Unsent);
+        // No watch: nothing is read.
+        assert_eq!(deliveries.sending(None), None);
+        assert!(deliveries.watches.lock().unwrap().is_empty());
     }
 
     #[test]

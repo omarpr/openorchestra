@@ -388,13 +388,15 @@ first round said:
   is held from the renewal's read of the saved sign-in through saving what
   Linear issued, so two instances never send Linear the same refresh token.
   The second waits, then takes the first's renewal. This lock *is* held
-  across the token request, which is bounded at 12 seconds (under the
-  20-second lock wait). It is always taken before the credential lock, never
+  across the token request, which is bounded at 30 seconds, like any call
+  to Linear (a renewal waiting longer than 20 seconds for the lock is only
+  "try again"). It is always taken before the credential lock, never
   after. Sign-in, Sign out and the cleanup don't take it, so they never wait
   on Linear: a sign-out or new sign-in during a renewal still wins, as the
   renewal's compare-and-save then finds another entry or none. Failing to
-  get it is "try again", never a sign-out. Limit: a renewal that times out
-  after Linear rotated the token loses it, as before.
+  get it is "try again", never a sign-out. New limit: the token request had
+  no deadline before; a renewal that gives up after 30 seconds, after Linear
+  rotated the token, loses the sign-in.
 - **A session is identified by all its credentials.** `SessionKey` is a
   SHA-256 digest of the client registration, access token and refresh
   token, so a new bearer with the same refresh token is another session for
@@ -405,7 +407,9 @@ first round said:
   wrapped HTTP client now also records, for each watched tool call (matched
   by its `params` as sent), the last status of each JSON-RPC request that
   carried it. Only a call no request carried (never sent), or whose every
-  request got a 401, is resent. Any other is never resent and is named
+  request got a 401, is resent. It fails closed: a request body that can't
+  be read, or a tool call that matches no watch, makes every watched call
+  "unsure". Any other is never resent and is named
   ("MIN-5 may not have got its comment."). This reverses the first round's
   "a 401 is tied to its bearer, not its call" for comments: delivery is now
   per call. Whether the sign-in ended is still decided per connection.
