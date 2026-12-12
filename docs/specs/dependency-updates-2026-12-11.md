@@ -501,6 +501,45 @@ Not covered by these tests: the Sign out test drives `LinearState::conn_or`
 with a fake caller, not the real `linear_sign_out` and `linear_flush` with
 a held Keychain removal, as harness-app has no gpui test support.
 
+#### Fifth code review fixes
+
+The fifth review found five more gaps. Three were one bug: a check, then a
+wait, then a request. Each request is now checked where it leaves the app.
+
+- **A queued connect runs for the sign-in it was asked under.** `connect`
+  read the epoch when its task first ran, so a connect queued before Sign
+  out read the old entry and built a provider for the new sign-in. It now
+  takes the epoch `linear_conn` saw (`connect_tokens`), and answers as the
+  ended sign-in before reading the Keychain and after each wait.
+- **A refused session is never used while its cleanup runs, or after the
+  cleanup gave up on the lock.** No connection opens while a cleanup is
+  under way (`conn_or`); a comment flushed meanwhile is held for the
+  cleanup to settle. The refusal is kept in memory
+  (`linear_auth::Unrecorded`) from the moment it is found until a step
+  holding the lock records it, removes the session or finds another one
+  saved. The standing check, a connect and its store treat a session it
+  ended as refused (`with_unrecorded`), and the standing check records it
+  under the lock (as said, so the toast isn't raised twice). The standing
+  check also waits while a cleanup is under way.
+- **An MCP request is checked as it leaves.** `Watched::send` re-reads the
+  saved sign-in right before the request goes out, not only before the
+  call: none (or a refused one) sends nothing and the call stays unsent;
+  another instance's sign-in goes out with its bearer, never the one the
+  request was built with.
+- **A token request is checked as it leaves.** `renew` checks the epoch
+  again after reading the saved sign-in, and the token request's client
+  sends nothing once the sign-in ended.
+- **A sign-in with no refresh token ends only when Linear refuses its
+  token.** Its token is offered whatever its expiry, so Zed never asks for
+  a renewal ahead of a call, and a renewal with nothing to renew with is no
+  ending by itself. Only a real 401 to the call is
+  (`Reporting`, `McpCaller`).
+
+Not covered by these tests: the queued connect is tested through
+`connect_tokens`, and the cleanup gate through `LinearState::conn_or`, not
+the real `connect`, `linear_signed_out` and `linear_check_signed_in` with a
+held lock, as harness-app has no gpui test support.
+
 ### 2. Zed v1.32.0 (harness-app)
 
 Files: `crates/harness-app/Cargo.toml`, `crates/harness-app/Cargo.lock`,
