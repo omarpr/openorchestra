@@ -566,7 +566,9 @@ held lock, as harness-app has no gpui test support.
 - **A sign-out elsewhere clears an old warning here.** A cleanup that
   finds no ending in the record clears the shown ending and the unreadable
   warning (`LinearState::show_ending`), and keeps the note about a comment
-  it stopped.
+  it stopped. A cleanup that records an ending, or adopts another
+  instance's sign-in (`LinearState::adopted`), clears an earlier failed
+  read's warning too, as it read the entry whole.
 - **A picked ticket stays in New Task.** With the sign-in gone and gh not
   ready, the Ticket section drew only the warning, hiding a ticket that
   still goes with the task. It now draws the picked card and its ✕, and
