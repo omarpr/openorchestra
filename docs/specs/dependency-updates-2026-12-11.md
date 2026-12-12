@@ -430,6 +430,40 @@ Not covered by these tests: the comment and renewal tests drive the wrapped
 HTTP client and the provider with fakes, not Zed's real `HttpTransport` and
 client, as harness-app has no gpui test support.
 
+#### Third code review fixes
+
+The third review found four ways the sign-in could still end silently, or
+be used after it ended:
+
+- **An ending is said even when no call waits for it.** Zed's 30-second
+  call timer starts when a call is queued, so a slow 401 and a slow token
+  request could outlast the call, and the connection is dropped once the
+  call fails. Each renewal now runs on its own task (`Detached`), so
+  neither stops it halfway. The provider says a refused refresh token, a
+  session with none, or a saved sign-in that went to one workspace-wide
+  listener, which handles it as a call's sign-out would be
+  (`linear_signed_out`). A transport wrapper (`Reporting`) says a 401 to a
+  token Linear had just issued when the connection gives up. The epoch
+  check makes every repeat a no-op, and the record keeps the toast to one.
+  Limit: a 401 to a token Linear just issued is final only where the
+  transport gives up, so it is not said if the connection is dropped before
+  that send ends.
+- **Nothing is sent after the app signs out or in again.** Each provider
+  belongs to its sign-in's epoch. Once that ends, it offers no token and
+  renews nothing, and the wrapped HTTP client refuses every request just
+  before it would go out, with a bearer or without. A comment queued behind
+  a slow request stays unsent, so it's resent under a new sign-in or named
+  as lost.
+- **A refused session the Keychain kept is never used again.** A new
+  connection's read, and the provider's reads before each call and renewal,
+  treat it as no sign-in. Its cleanup names that session, so the removal is
+  tried again, and it is never taken for another instance's sign-in.
+- **An ending is never the picker's note.** A failed search or pick that
+  ended the sign-in leaves the note empty: the warning line says it once the
+  cleanup records an ending, and never after a deliberate sign-out in either
+  instance. An earlier sign-in's failure says "try again" only while signed
+  in.
+
 ### 2. Zed v1.32.0 (harness-app)
 
 Files: `crates/harness-app/Cargo.toml`, `crates/harness-app/Cargo.lock`,
