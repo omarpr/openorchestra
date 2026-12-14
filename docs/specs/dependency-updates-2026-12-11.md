@@ -580,6 +580,47 @@ not the real `linear_check_signed_in` and `linear_signed_out` with a held
 Keychain, and the Ticket section through `ticket_body`, not a rendered
 dialog, as harness-app has no gpui test support.
 
+#### Seventh code review fixes
+
+- **Nothing is sent while the saved sign-in can't be read.** `check_saved`
+  took a failed read for "the one in use", so a queued factory comment
+  could go out with a bearer another instance had signed out of, and a
+  renewal could send a refresh token another instance had replaced (which
+  Linear would refuse, ending the sign-in). A failed read is now
+  `SavedCheck::Unverified`: `Guarded`, `Watched::send` and the kept
+  provider in `connect_tokens` send nothing and answer "try again" (a
+  `Call` error, never an ending), and the provider and epoch are kept.
+  `renew` returns `Transient` before any token request. A comment stopped
+  this way is reported in a note and not sent again, as for any other
+  failure that isn't an ending.
+- **A renewal whose save failed is saved once the Keychain recovers.**
+  `check_saved`, finding the saved entry still the one the session in use
+  was renewed from, saves that renewal again through the store's
+  compare-and-save under the lock (`save_unsaved`), with no token request.
+  A sign-out, a new sign-in or another instance's renewal since still wins.
+- **Sign out records the deliberate sign-out first.** `sign_out` (was
+  `sign_out_entry`) reads the entry, writes `signed_out` to the record,
+  then removes the entry. A record that can't be written removes nothing.
+  A removal that fails puts the earlier record back, so a refused session
+  it kept stays refused. **Sign in** says when its record couldn't be
+  written (`signed_in_unrecorded`) and runs the standing check, which
+  writes `signed_in` while the entry is present (as at launch and each
+  time New Task opens).
+- **A refused fresh bearer outlasts a transient retry.** A 401 to a bearer
+  issued during the call ended the sign-in only when no renewal, or a
+  successful one, followed. When the retry's renewal couldn't reach Linear
+  the classifier saw only that. `Refusal` now says whether the refused
+  bearer was issued by a renewal that finished during the call (`fresh`,
+  from the generation it was issued at), and such a refusal signs out over
+  a `Transient` renewal. A bearer renewed in an earlier call, refused now
+  with a transient renewal, still keeps the sign-in. A refusal counts only
+  while its session is still the one in use.
+
+Each new test fails with its fix reverted (checked one at a time).
+Not covered: the UI side of a failed sign-in record write (the note and
+the standing check it starts) is untested, as harness-app has no gpui test
+support.
+
 ### 2. Zed v1.32.0 (harness-app)
 
 Files: `crates/harness-app/Cargo.toml`, `crates/harness-app/Cargo.lock`,
