@@ -268,14 +268,19 @@ impl ToolCaller for Guarded {
     fn call(&self, name: &str, args: Value) -> BoxFuture<'static, Result<CallResult, LinearError>> {
         let (inner, tokens, name) = (self.inner.clone(), self.tokens.clone(), name.to_string());
         Box::pin(async move {
-            if tokens.check_saved().await == SavedCheck::Gone {
-                let gone = SignOut {
-                    reason: linear_auth::REMOVED_ELSEWHERE.to_string(),
-                    epoch: tokens.epoch(),
-                    rejected: None,
-                    unsent: true,
-                };
-                return Err(LinearError::SignedOut(gone));
+            match tokens.check_saved().await {
+                SavedCheck::Gone => {
+                    let gone = SignOut {
+                        reason: linear_auth::REMOVED_ELSEWHERE.to_string(),
+                        epoch: tokens.epoch(),
+                        rejected: None,
+                        unsent: true,
+                    };
+                    return Err(LinearError::SignedOut(gone));
+                }
+                // Not known to be the saved sign-in: nothing is sent.
+                SavedCheck::Unverified(e) => return Err(LinearError::Call(linear_auth::unverified(&e))),
+                SavedCheck::Same | SavedCheck::Adopted => {}
             }
             inner.call(&name, args).await
         })
@@ -490,10 +495,12 @@ async fn connect_tokens<F: std::future::Future<Output = SavedRead>>(
             if !epoch.is_current(connected) {
                 return Err(ended());
             }
-            if check == SavedCheck::Gone {
-                return Err((Some(tokens), LinearError::SignedOut(gone())));
+            match check {
+                SavedCheck::Gone => Err((Some(tokens), LinearError::SignedOut(gone()))),
+                // Kept for the next connect, which checks again.
+                SavedCheck::Unverified(e) => Err((Some(tokens), LinearError::Call(linear_auth::unverified(&e)))),
+                SavedCheck::Same | SavedCheck::Adopted => Ok(tokens),
             }
-            Ok(tokens)
         }
         None => {
             let read = load().await;
@@ -670,8 +677,11 @@ async fn register(
 /// Sign in to Linear's MCP server in the browser (OAuth 2.1: dynamic client
 /// registration, PKCE, a loopback callback) and save the session, with the
 /// record that says so, under the lock in `data_dir`. Every address Linear
-/// names for it must be on `linear.app`.
-pub(crate) async fn sign_in(data_dir: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+/// names for it must be on `linear.app`. Signed in, with why the record
+/// couldn't be written if it couldn't: the standing check writes it next
+/// time ([`linear_auth::standing`]), and until then a lost sign-in can't be
+/// told from one never made.
+pub(crate) async fn sign_in(data_dir: &Path, cx: &mut AsyncApp) -> anyhow::Result<Option<String>> {
     use anyhow::Context as _;
     let http = crate::linear_http::linear_http_client();
     let url = server_url();
@@ -762,8 +772,8 @@ pub(crate) async fn sign_in(data_dir: &Path, cx: &mut AsyncApp) -> anyhow::Resul
     };
     let _locked = lock_sign_in(data_dir, cx).await.map_err(anyhow::Error::msg).context("could not save the Linear sign-in")?;
     store_session(&session, cx).await.context("could not save the Linear sign-in")?;
-    linear_auth::write_record(&linear_auth::record_path(data_dir), &linear_auth::SignInRecord::signed_in()).ok();
-    Ok(())
+    let recorded = linear_auth::write_record(&linear_auth::record_path(data_dir), &linear_auth::SignInRecord::signed_in());
+    Ok(recorded.err())
 }
 
 /// The app's Linear state: whether it is signed in (unknown until read),
@@ -1371,7 +1381,7 @@ impl super::HarnessWorkspace {
             ws.update(cx, |ws, cx| {
                 ws.linear.signing_in = false;
                 match result {
-                    Ok(()) => {
+                    Ok(unrecorded) => {
                         // Connections of an earlier sign-in end with it.
                         ws.linear.epoch.end();
                         ws.linear.drop_sign_in();
@@ -1383,7 +1393,15 @@ impl super::HarnessWorkspace {
                         ws.linear.unreadable = None;
                         // The new session is no earlier ending's.
                         ws.linear.refusals.clear();
-                        ws.set_note("Signed in to Linear.".to_string());
+                        match unrecorded {
+                            None => ws.set_note("Signed in to Linear.".to_string()),
+                            // Tried again by the standing check (now, at launch
+                            // and when New Task opens).
+                            Some(e) => {
+                                ws.set_error_note(signed_in_unrecorded(&e));
+                                ws.linear_check_signed_in(cx);
+                            }
+                        }
                         if ws.new_task.is_some() {
                             ws.linear_search(cx);
                         }
@@ -1407,14 +1425,7 @@ impl super::HarnessWorkspace {
             // The entry and the record change together, under the lock, so
             // another instance never sees one without the other.
             let result = match lock_sign_in(&data_dir, cx).await {
-                Ok(_locked) => {
-                    let removed = linear_auth::sign_out_entry(&AppVault(cx.clone())).await;
-                    if removed.is_ok() {
-                        let path = linear_auth::record_path(&data_dir);
-                        linear_auth::write_record(&path, &linear_auth::SignInRecord::signed_out()).ok();
-                    }
-                    removed
-                }
+                Ok(_locked) => linear_auth::sign_out(&AppVault(cx.clone()), &linear_auth::record_path(&data_dir)).await,
                 Err(e) => Err(format!("Could not sign out of Linear: {e}")),
             };
             ws.update(cx, |ws, cx| {
@@ -2195,6 +2206,11 @@ pub(crate) fn ticket_ref(t: &Ticket) -> worktrees::LinearTicketRef {
 }
 
 /// What Sign out says, and where access is revoked for good.
+/// Signed in, but the record that says so couldn't be written (`e`).
+pub(crate) fn signed_in_unrecorded(e: &str) -> String {
+    format!("Signed in to Linear, but couldn't save that you did ({e}), so a lost sign-in might go unsaid. It's tried again when New Task opens.")
+}
+
 pub(crate) const SIGNED_OUT_NOTE: &str =
     "Signed out. To revoke openOrchestra's access, remove it under Linear → Settings → Security & access.";
 

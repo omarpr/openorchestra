@@ -92,11 +92,14 @@ impl Refresh {
 }
 
 /// A 401 Linear answered to a call: whether the bearer it refused was one
-/// Linear's token endpoint had just issued to this provider (and still its
-/// current token), and for which session.
+/// Linear's token endpoint had issued to this provider (and still its
+/// current token), and for which session; and whether that bearer was
+/// issued by a renewal that finished during the call (`fresh`), not one an
+/// earlier call renewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub(crate) issued: Option<SessionKey>,
+    pub(crate) fresh: bool,
 }
 
 /// The sessions Linear's refusal ends: the one it refused (`key`) and, when
@@ -139,7 +142,10 @@ pub(crate) enum Failure {
 /// Only Linear ending the sign-in signs out: a refused refresh token, a
 /// session with none, or a 401 to a bearer Linear had just issued. A 401
 /// to a bearer this provider started with or took from another instance,
-/// or one sent with no bearer, keeps the sign-in.
+/// or one sent with no bearer, keeps the sign-in. A renewal that couldn't
+/// reach Linear keeps it too, unless Linear had refused a bearer issued
+/// during this call (`fresh`): that refusal stands, whatever the retry's
+/// renewal met.
 pub(crate) fn classify(
     challenge: Option<&WwwAuthenticate>,
     renewal: Option<&Refresh>,
@@ -154,9 +160,12 @@ pub(crate) fn classify(
         Some(Refresh::Rejected { code, key }) => signed_out(&format!("Linear ended the sign-in ({code})"), Some(key)),
         Some(Refresh::NoRefreshToken(key)) => signed_out("Linear refused the sign-in and it can't be renewed", Some(key)),
         Some(Refresh::Gone) => signed_out(REMOVED_ELSEWHERE, None),
-        Some(Refresh::Transient(why)) => Failure::Call(format!("Couldn't renew the Linear sign-in ({why}). Try again.")),
+        Some(Refresh::Transient(why)) => match refusal {
+            Some(Refusal { issued: Some(key), fresh: true }) => signed_out("Linear refused the renewed sign-in", Some(key)),
+            _ => Failure::Call(format!("Couldn't renew the Linear sign-in ({why}). Try again.")),
+        },
         Some(Refresh::Refreshed(_) | Refresh::Adopted(_)) | None => match refusal {
-            Some(Refusal { issued: Some(key) }) => signed_out("Linear refused the renewed sign-in", Some(key)),
+            Some(Refusal { issued: Some(key), .. }) => signed_out("Linear refused the renewed sign-in", Some(key)),
             _ => Failure::Call("Linear asked for the sign-in again while it was being renewed. Try again.".to_string()),
         },
     })
@@ -301,19 +310,38 @@ pub(crate) async fn delete_if_refused(
     then
 }
 
-/// **Sign out**: delete the saved sign-in, never one that can't be read.
-pub(crate) async fn sign_out_entry(vault: &dyn Vault) -> Result<(), String> {
-    match vault.read().await {
-        Err(e) => Err(format!(
+/// **Sign out** (the caller holds the lock): delete the saved sign-in,
+/// never one that can't be read, and record that the user signed out in the
+/// record at `path`. The record is written first, so no instance ever takes
+/// the removal for a lost sign-in; when it can't be written nothing is
+/// removed. When the entry can't be removed the record from before is put
+/// back, so a refused session it kept stays refused.
+pub(crate) async fn sign_out(vault: &dyn Vault, path: &Path) -> Result<(), String> {
+    let saved = vault.read().await;
+    if let Err(e) = &saved {
+        return Err(format!(
             "Couldn't read the Linear sign-in from the Keychain ({e}), so it was left as it is. Signing in again replaces it."
-        )),
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => match vault.remove().await {
-            Ok(()) => Ok(()),
-            // Gone already (another instance signed out meanwhile): signed out too.
-            Err(_) if matches!(vault.read().await, Ok(None)) => Ok(()),
-            Err(e) => Err(format!("Could not sign out of Linear: {e}")),
-        },
+        ));
+    }
+    let before = read_record(path);
+    let after = SignInRecord::signed_out();
+    if before != after {
+        write_record(path, &after)
+            .map_err(|e| format!("Could not sign out of Linear: couldn't save that you signed out ({e}). Nothing was changed."))?;
+    }
+    if !matches!(saved, Ok(Some(_))) {
+        return Ok(());
+    }
+    match vault.remove().await {
+        Ok(()) => Ok(()),
+        // Gone already (another instance signed out meanwhile): signed out too.
+        Err(_) if matches!(vault.read().await, Ok(None)) => Ok(()),
+        Err(e) => {
+            if before != after && write_record(path, &before).is_err() {
+                log::warn!("couldn't put the Linear sign-in record back after a failed sign-out");
+            }
+            Err(format!("Could not sign out of Linear: {e}"))
+        }
     }
 }
 
@@ -345,11 +373,12 @@ struct RefreshLog {
     last: Option<Refresh>,
 }
 
-/// The 401s Linear answered so far: how many, and the last.
+/// The 401s Linear answered so far: how many, and the last: the session
+/// whose issued bearer it refused, if any, and the renewal that issued it.
 #[derive(Debug, Default)]
 struct RefusalLog {
     count: u64,
-    last: Option<Refusal>,
+    last: Option<(Option<SessionKey>, u64)>,
 }
 
 /// The session in use.
@@ -364,6 +393,9 @@ struct Held {
     unsaved: Vec<SessionKey>,
     /// Its access token came from Linear's token endpoint, to this provider.
     issued: bool,
+    /// The renewal (its generation, counted from 1) that issued it; 0 when
+    /// none did.
+    issued_at: u64,
     /// The saved sign-in went: no token is offered any more.
     retired: bool,
 }
@@ -378,8 +410,12 @@ pub(crate) struct Mark {
 /// What the saved sign-in is, checked before a call is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SavedCheck {
-    /// The one in use (or it can't be read: the one in use is kept).
+    /// The one in use.
     Same,
+    /// It can't be read, so whether the one in use is still the saved one
+    /// isn't known: nothing is sent until a read says so (another instance
+    /// may have signed out, or in as someone else). The provider is kept.
+    Unverified(String),
     /// Another instance saved another: it is used from now on.
     Adopted,
     /// There is none: the provider is retired.
@@ -441,6 +477,7 @@ impl LinearTokens {
                 unsaved: Vec::new(),
                 session,
                 issued: false,
+                issued_at: 0,
                 retired: false,
             }),
             http,
@@ -515,6 +552,13 @@ impl LinearTokens {
             let refusals = self.refusals.lock().unwrap();
             (refusals.count > mark.refusals).then(|| refusals.last.clone()).flatten()
         };
+        // Only a refused bearer that is still the session in use counts as
+        // its refusal: one another instance's session replaced since is moot.
+        let current = SessionKey::of(&self.session());
+        let refusal = refusal.map(|(issued, at)| Refusal {
+            issued: issued.filter(|key| *key == current),
+            fresh: at > mark.renewals,
+        });
         classify(challenge, renewal.as_ref(), refusal.as_ref()).map(|f| self.with_renewed_from(f))
     }
 
@@ -534,14 +578,15 @@ impl LinearTokens {
 
     /// Linear answered 401 to a request sent with `bearer`.
     fn note_refused(&self, bearer: Option<&str>) {
-        let issued = {
+        let (issued, at) = {
             let held = self.held.lock().unwrap();
-            (held.issued && bearer == Some(held.session.tokens.access_token.as_str()))
-                .then(|| SessionKey::of(&held.session))
+            let issued = (held.issued && bearer == Some(held.session.tokens.access_token.as_str()))
+                .then(|| SessionKey::of(&held.session));
+            (issued, held.issued_at)
         };
         let mut refusals = self.refusals.lock().unwrap();
         refusals.count += 1;
-        refusals.last = Some(Refusal { issued });
+        refusals.last = Some((issued, at));
     }
 
     fn session(&self) -> OAuthSession {
@@ -572,7 +617,10 @@ impl LinearTokens {
     }
 
     /// Use `session`, which Linear just issued; `saved` when it was saved.
+    /// Called by the renewal under way, which finishes as the next
+    /// generation.
     fn use_renewed(&self, session: OAuthSession, saved: bool) {
+        let issued_at = self.generation() + 1;
         let mut held = self.held.lock().unwrap();
         let key = SessionKey::of(&session);
         if saved {
@@ -583,6 +631,7 @@ impl LinearTokens {
         }
         held.session = session;
         held.issued = true;
+        held.issued_at = issued_at;
     }
 
     fn retire(&self) {
@@ -597,7 +646,10 @@ impl LinearTokens {
 
     /// Before a call: is the saved sign-in still the one in use? Another
     /// instance's is taken; none retires the provider, so no call sends its
-    /// token again. Waits for a renewal under way.
+    /// token again; one that can't be read sends nothing for now
+    /// ([`SavedCheck::Unverified`]). A renewal whose save failed is saved
+    /// now, over the session it was renewed from. Waits for a renewal under
+    /// way.
     pub(crate) async fn check_saved(&self) -> SavedCheck {
         let _one_at_a_time = self.renewing.lock().await;
         if self.retired() {
@@ -618,10 +670,49 @@ impl LinearTokens {
                 self.adopt(saved);
                 SavedCheck::Adopted
             }
-            Ok(Some(_)) => SavedCheck::Same,
+            Ok(Some(_)) => self.save_unsaved().await,
             Err(e) => {
                 log::warn!("couldn't re-read the Linear sign-in before a call ({e})");
+                SavedCheck::Unverified(e)
+            }
+        }
+    }
+
+    /// The saved sign-in is still the one the session in use was renewed
+    /// from: when saving that renewal failed, save it again now (the lock
+    /// and the compare are the store's, so a Sign out, a sign-in or another
+    /// instance's renewal since still wins). No token request is made.
+    async fn save_unsaved(&self) -> SavedCheck {
+        let (expected, session) = {
+            let held = self.held.lock().unwrap();
+            if held.unsaved.is_empty() {
+                return SavedCheck::Same;
+            }
+            (held.saved.clone(), held.session.clone())
+        };
+        let key = SessionKey::of(&session);
+        match self.store.save_if(expected, session).await {
+            Saved::Written => {
+                let mut held = self.held.lock().unwrap();
+                if SessionKey::of(&held.session) == key {
+                    held.saved = key;
+                    held.unsaved.clear();
+                }
                 SavedCheck::Same
+            }
+            // Kept in memory, as before: tried again before the next call.
+            Saved::Unreadable(e) | Saved::Failed(e) => {
+                log::warn!("still couldn't save the renewed Linear sign-in ({e})");
+                SavedCheck::Same
+            }
+            Saved::Replaced(other) => {
+                self.adopt(*other);
+                SavedCheck::Adopted
+            }
+            Saved::Gone => {
+                self.retire();
+                self.report(Some(Failure::SignedOut { reason: REMOVED_ELSEWHERE.to_string(), rejected: None }));
+                SavedCheck::Gone
             }
         }
     }
@@ -657,11 +748,12 @@ impl LinearTokens {
                 saved
             }
             Ok(Some(_)) => mine,
-            // Renewing the one in memory may still work; a read error is
-            // never a reason to drop the sign-in.
+            // Never a reason to drop the sign-in, nor to renew the one in
+            // memory: another instance may have renewed it already, and
+            // Linear would refuse the refresh token it replaced.
             Err(e) => {
                 log::warn!("couldn't re-read the Linear sign-in before renewing it ({e})");
-                mine
+                return Refresh::Transient(format!("couldn't read it from the Keychain: {e}"));
             }
         };
         // The sign-in may have ended while the saved one was read (Sign out,
@@ -1099,8 +1191,15 @@ impl HttpClient for Watched {
             // Checked again as it leaves, not only before the call: the
             // other instance may have signed out (or in) while it queued
             // behind another request. None saved (or one Linear refused)
-            // sends nothing; another instance's sign-in is sent instead.
-            if tokens.check_saved().await == SavedCheck::Gone || tokens.retired() {
+            // sends nothing; another instance's sign-in is sent instead; one
+            // that can't be read sends nothing for now, and the call it
+            // carries stays unsent.
+            match tokens.check_saved().await {
+                SavedCheck::Gone => return Err(ended()),
+                SavedCheck::Unverified(e) => return Err(anyhow::anyhow!("{}", unverified(&e))),
+                SavedCheck::Same | SavedCheck::Adopted => {}
+            }
+            if tokens.retired() {
                 return Err(ended());
             }
             let auth = http_client::http::header::AUTHORIZATION;
@@ -1133,6 +1232,12 @@ impl HttpClient for Watched {
             Ok(response)
         })
     }
+}
+
+/// Why nothing was sent while the saved sign-in can't be read
+/// ([`SavedCheck::Unverified`]): "try again", never an ending.
+pub(crate) fn unverified(e: &str) -> String {
+    format!("Couldn't read the Linear sign-in from the Keychain ({e}), so nothing was sent to Linear. Try again.")
 }
 
 /// `inner`, keeping the status of the last answer (the token request's:
@@ -1513,7 +1618,7 @@ mod tests {
     }
 
     fn issued(refresh: &str) -> Refusal {
-        Refusal { issued: Some(key(refresh)) }
+        Refusal { issued: Some(key(refresh)), fresh: false }
     }
 
     #[test]
@@ -1552,7 +1657,7 @@ mod tests {
         );
         // A 401 to a bearer it started with, took from another instance, or
         // none at all: kept.
-        let other = Refusal { issued: None };
+        let other = Refusal { issued: None, fresh: false };
         assert!(matches!(classify(c, Some(&Refresh::Refreshed(key("new"))), Some(&other)), Some(Failure::Call(_))));
         assert!(matches!(classify(c, Some(&Refresh::Adopted(key("new"))), Some(&other)), Some(Failure::Call(_))));
         assert!(matches!(classify(c, None, None), Some(Failure::Call(_))));
@@ -2338,12 +2443,15 @@ mod tests {
         assert_eq!(http.requests.load(Ordering::SeqCst), 0);
         assert_eq!(store.saves.load(Ordering::SeqCst), 0);
         assert_eq!(t.access_token(), None, "retired");
-        // An unreadable entry: the one in memory is renewed and used, and
-        // nothing is written over the entry.
+        // An unreadable entry: nothing is renewed (another instance may have
+        // renewed it already, and Linear would refuse the refresh token it
+        // replaced), nothing is written, and the sign-in is kept.
         let store = FakeStore::reading(Err("locked".into()));
         let t = tokens(&store, &http, session(Some("r1"), "a1"));
-        assert!(futures::executor::block_on(t.try_refresh()).unwrap());
-        assert_eq!(t.access_token().as_deref(), Some("a2"));
+        assert!(!futures::executor::block_on(t.try_refresh()).unwrap());
+        assert!(matches!(t.last_refresh().1, Some(Refresh::Transient(why)) if why.contains("locked")));
+        assert_eq!(http.requests.load(Ordering::SeqCst), 0, "no token request");
+        assert_eq!(t.access_token().as_deref(), Some("a1"), "kept, not retired");
         assert_eq!(store.saves.load(Ordering::SeqCst), 0);
     }
 
@@ -2356,11 +2464,25 @@ mod tests {
         let t = tokens(&store, &http, s);
         assert!(futures::executor::block_on(t.try_refresh()).unwrap());
         assert_eq!(store.refresh_token().as_deref(), Some("r1"), "not saved");
-        // The saved one is older, not another instance's: not taken.
+        // The saved one is older, not another instance's: not taken. Saving
+        // the renewal is tried again before the call, and fails again.
         assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
         assert_eq!(t.access_token().as_deref(), Some("a2"));
-        // The next renewal uses the newest refresh token, and saves over it.
+        assert_eq!(store.refresh_token().as_deref(), Some("r1"));
+        // The Keychain takes writes again: the next call's check saves the
+        // renewal, with no token request.
         store.refuse_writes.store(false, Ordering::SeqCst);
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
+        assert_eq!(store.refresh_token().as_deref(), Some("r2"));
+        assert_eq!(http.requests.load(Ordering::SeqCst), 1);
+        // Saved once: the next check writes nothing.
+        let saves = store.saves.load(Ordering::SeqCst);
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
+        assert_eq!(store.saves.load(Ordering::SeqCst), saves);
+        // A new provider (the app relaunched) starts from the rotated one.
+        let relaunched = tokens(&store, &http, store.read_now().unwrap().unwrap());
+        assert_eq!(relaunched.access_token().as_deref(), Some("a2"));
+        // The next renewal uses the newest refresh token, and saves over it.
         assert!(futures::executor::block_on(t.try_refresh()).unwrap());
         assert_eq!(store.refresh_token().as_deref(), Some("r3"));
         assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
@@ -2521,10 +2643,10 @@ mod tests {
         store.set(Ok(Some(session(Some("r7"), "a7"))));
         assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Adopted);
         assert_eq!(t.access_token().as_deref(), Some("a7"));
-        // An unreadable one keeps the one in use.
+        // An unreadable one keeps the one in use, but can't vouch for it.
         store.set(Err("locked".into()));
-        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
-        assert_eq!(t.access_token().as_deref(), Some("a7"));
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Unverified("locked".into()));
+        assert_eq!(t.access_token().as_deref(), Some("a7"), "kept, not retired");
     }
 
     #[test]
@@ -2547,16 +2669,155 @@ mod tests {
 
     #[test]
     fn sign_out_never_deletes_an_entry_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
         let store = FakeStore::reading(Err("it doesn't read as a sign-in".into()));
-        let refused = futures::executor::block_on(sign_out_entry(&*store));
+        let refused = futures::executor::block_on(sign_out(&*store, &path));
         assert!(refused.is_err_and(|e| e.contains("left as it is")));
         assert_eq!(store.removes.load(Ordering::SeqCst), 0);
-        // A readable one is deleted; none is signed out already.
+        assert_eq!(read_record(&path), SignInRecord::signed_in(), "the record is left as it is too");
+        // A readable one is deleted, and the record says so; none is signed
+        // out already.
         let store = FakeStore::holding(Some(session(Some("r1"), "a1")));
-        assert_eq!(futures::executor::block_on(sign_out_entry(&*store)), Ok(()));
+        assert_eq!(futures::executor::block_on(sign_out(&*store, &path)), Ok(()));
         assert_eq!(store.removes.load(Ordering::SeqCst), 1);
-        assert_eq!(futures::executor::block_on(sign_out_entry(&*store)), Ok(()));
+        assert_eq!(read_record(&path), SignInRecord::signed_out());
+        assert_eq!(futures::executor::block_on(sign_out(&*store, &path)), Ok(()));
         assert_eq!(store.removes.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_out_whose_record_cannot_be_written_removes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The record says signed in, and its folder is read-only, so saving
+        // that the user signed out fails (not as root, which writes anyway).
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let store = FakeStore::holding(Some(session(Some("r1"), "a1")));
+        let failed = futures::executor::block_on(sign_out(&*store, &path));
+        // The entry stays, so the next check finds a sign-in, never one lost
+        // without a word.
+        assert!(failed.is_err_and(|e| e.contains("couldn't save that you signed out")));
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+        assert!(matches!(store.read_now(), Ok(Some(_))));
+        // No entry (signed out elsewhere, or lost): not said to be signed
+        // out while the record still says signed in, so the warning stays.
+        let store = FakeStore::holding(None);
+        assert!(futures::executor::block_on(sign_out(&*store, &path)).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read_record(&path), SignInRecord::signed_in());
+    }
+
+    #[test]
+    fn a_sign_out_whose_removal_fails_puts_the_record_back() {
+        // A refused session the Keychain kept: its ending stays recorded, so
+        // it never reads as signed in again after a failed sign-out.
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        let kept = session(Some("r1"), "a1");
+        let ended = Ended {
+            reason: "Linear ended the sign-in (invalid_grant)".into(),
+            at: NOW.into(),
+            announced: true,
+            refused: Some(SessionKey::of(&kept).digest().to_string()),
+        };
+        let before = SignInRecord { signed_in: true, ended: Some(ended) };
+        write_record(&path, &before).unwrap();
+        let store = FakeStore::holding(Some(kept.clone()));
+        store.refuse_removes.store(true, Ordering::SeqCst);
+        let failed = futures::executor::block_on(sign_out(&*store, &path));
+        assert!(failed.is_err_and(|e| e.contains("removal refused")));
+        assert_eq!(read_record(&path), before);
+        assert!(still_refused(&read_record(&path), &SessionKey::of(&kept)));
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_saved_sign_in_cannot_be_read() {
+        // Another instance signed out (or in as someone else), and this
+        // instance's read of the Keychain fails: a queued request sends
+        // nothing with the old bearer, and the call it carries stays unsent.
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let http = linear(renewed);
+        let t = tokens(&store, &http, s);
+        let deliveries = Arc::new(Deliveries::default());
+        let watched = Watched::new(http.clone(), t.clone(), deliveries.clone());
+        let params = serde_json::json!({"name": "save_comment", "arguments": {"issueId": "MIN-5"}});
+        let request = |bearer: &str| tool_call(1, &params, bearer);
+        store.set(Err("locked".into()));
+        let watch = deliveries.watch(params.clone());
+        let sent = futures::executor::block_on(watched.send(request("a1")));
+        assert!(sent.is_err_and(|e| e.to_string().contains("nothing was sent")));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 0, "no request left");
+        assert_eq!(deliveries.finish(watch), Delivery::Unsent);
+        assert!(!t.retired(), "the sign-in is kept");
+        // Readable again, with another instance's sign-in saved meanwhile:
+        // that one is sent, never the old bearer.
+        store.set(Ok(Some(session(Some("r7"), "a7"))));
+        let sent = futures::executor::block_on(watched.send(request("a1"))).unwrap();
+        assert_eq!(sent.status().as_u16(), 200);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.access_token().as_deref(), Some("a7"));
+    }
+
+    #[test]
+    fn a_refused_fresh_bearer_ends_the_sign_in_even_when_the_retry_cannot_renew() {
+        // Expired: renewed before the call (a2), Linear refuses a2 with a
+        // 401, and the retry's renewal can't reach Linear (503). Linear
+        // refused a bearer it issued during this call: signed out.
+        let mine = expired_session("r1", "a1");
+        let store = FakeStore::holding(Some(mine.clone()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let http = linear_mcp(
+            move |refresh| if counted.fetch_add(1, Ordering::SeqCst) == 0 { renewed(refresh) } else { Ok((503, "busy".into())) },
+            |_| 401,
+        );
+        let t = tokens(&store, &http, mine);
+        let refused = SessionKey::of(&session(Some("r2"), "a2"));
+        assert_eq!(
+            call(&t, &http),
+            Some(Failure::SignedOut { reason: "Linear refused the renewed sign-in".into(), rejected: Some(Refused::of(refused)) })
+        );
+        assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_bearer_renewed_in_an_earlier_call_refused_with_a_transient_renewal_keeps_the_sign_in() {
+        // a2 was issued by a renewal before this call. Linear answers it
+        // 401 now and the renewal can't reach Linear: a network blip, not
+        // an ending, so the sign-in is kept.
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let http = linear_mcp(
+            move |refresh| if counted.fetch_add(1, Ordering::SeqCst) == 0 { renewed(refresh) } else { Ok((503, "busy".into())) },
+            |_| 401,
+        );
+        let t = tokens(&store, &http, s);
+        assert!(futures::executor::block_on(t.try_refresh()).unwrap());
+        assert_eq!(t.access_token().as_deref(), Some("a2"));
+        assert!(matches!(call(&t, &http), Some(Failure::Call(why)) if why.contains("503")));
+        assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn only_a_fresh_refusal_outlasts_a_transient_renewal() {
+        let c = Some(challenge());
+        let transient = Refresh::Transient("Linear answered 503".into());
+        let fresh = Refusal { issued: Some(key("new")), fresh: true };
+        assert_eq!(
+            classify(c.as_ref(), Some(&transient), Some(&fresh)),
+            Some(Failure::SignedOut { reason: "Linear refused the renewed sign-in".into(), rejected: Some(Refused::of(key("new"))) })
+        );
+        assert!(matches!(classify(c.as_ref(), Some(&transient), Some(&issued("new"))), Some(Failure::Call(_))));
+        let bare = Refusal { issued: None, fresh: true };
+        assert!(matches!(classify(c.as_ref(), Some(&transient), Some(&bare)), Some(Failure::Call(_))));
     }
 
     // ---- Endings no call waits for, and requests after the sign-in ended
