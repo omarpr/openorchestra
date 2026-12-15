@@ -789,6 +789,9 @@ pub(crate) struct LinearState {
     pub(crate) ended: Option<linear_auth::Ended>,
     /// The saved sign-in exists but can't be read: why.
     pub(crate) unreadable: Option<String>,
+    /// An ending the standing check showed but couldn't write
+    /// ([`linear_auth::Unwritten`]).
+    unwritten: Option<linear_auth::Unwritten>,
     /// How many standing checks found the saved sign-in unreadable: a
     /// search or pick notes it as it starts, so its answer clears only a
     /// failure from before it began ([`Self::verified`]).
@@ -1363,14 +1366,22 @@ impl super::HarnessWorkspace {
     fn linear_apply_standing(&mut self, saved: &linear_auth::SavedRead, cx: &mut gpui::Context<Self>) {
         let path = linear_auth::record_path(&self.data_dir);
         let keychain = linear_auth::Keychain::of(saved);
+        let stamp = linear_auth::record_stamp(&path);
         let disk = linear_auth::read_record(&path);
-        // An ending shown before whose record couldn't be written: kept, so
-        // it isn't announced again, and written again now.
-        let shown = linear_auth::with_shown(&disk, self.linear.ended.as_ref(), &keychain);
-        let record = linear_auth::with_unrecorded(&shown, &self.linear.refusals, saved);
+        // An ending shown before whose record couldn't be written, while the
+        // record is unchanged since: kept, so it isn't announced again, and
+        // written again now.
+        let kept = linear_auth::with_unwritten(&disk, self.linear.unwritten.as_ref(), stamp, &keychain);
+        let record = linear_auth::with_unrecorded(&kept, &self.linear.refusals, saved);
         let (standing, write) = linear_auth::standing(&record, &keychain, &linear_auth::now_rfc3339());
-        if let Some(record) = write.or_else(|| (shown != disk).then(|| record.clone())) {
-            linear_auth::write_record(&path, &record).ok();
+        self.linear.unwritten = None;
+        // A Gone ending whose write failed is kept for the next check.
+        if let Some(record) = write.or_else(|| (kept != disk).then(|| record.clone()))
+            && linear_auth::write_record(&path, &record).is_err()
+            && matches!(standing, linear_auth::Standing::Gone { .. })
+            && let Some(ended) = record.ended.clone()
+        {
+            self.linear.unwritten = Some(linear_auth::Unwritten { ended, stamp: linear_auth::record_stamp(&path) });
         }
         let (toast, search) = self.linear.apply_standing(standing);
         if let Some(toast) = toast {

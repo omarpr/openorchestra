@@ -1460,15 +1460,37 @@ pub(crate) fn standing(record: &SignInRecord, keychain: &Keychain, now: &str) ->
     }
 }
 
-/// `record`, with the ending the app shows now (`shown`) when the record
-/// still says signed in with no ending and the entry is missing: an ending
-/// a standing check showed but couldn't write, kept so it is neither
-/// announced again nor dated again, and written on the next check. The
+/// An ending a standing check showed (its toast raised) but couldn't
+/// write to the record, and when the record file was last changed then
+/// ([`record_stamp`]): kept in memory so the next check neither announces
+/// nor dates it again, and writes it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unwritten {
+    pub(crate) ended: Ended,
+    pub(crate) stamp: Option<SystemTime>,
+}
+
+/// When the record at `path` was last changed, `None` when there is none.
+/// Every write replaces the file, so a sign-in elsewhere changes it.
+pub(crate) fn record_stamp(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// `record`, with the ending a failed write left unwritten (`unwritten`),
+/// only while it is still that sign-in's: the record file is unchanged
+/// since (`stamp`, now), still says signed in with no ending, and the
+/// entry is still missing. A sign-in made since (here or elsewhere)
+/// rewrote the file, so its own loss is announced and dated anew. The
 /// record unchanged otherwise.
-pub(crate) fn with_shown(record: &SignInRecord, shown: Option<&Ended>, keychain: &Keychain) -> SignInRecord {
-    match shown {
-        Some(shown) if record.signed_in && record.ended.is_none() && *keychain == Keychain::Missing => {
-            SignInRecord { signed_in: true, ended: Some(Ended { announced: true, ..shown.clone() }) }
+pub(crate) fn with_unwritten(
+    record: &SignInRecord,
+    unwritten: Option<&Unwritten>,
+    stamp: Option<SystemTime>,
+    keychain: &Keychain,
+) -> SignInRecord {
+    match unwritten {
+        Some(u) if u.stamp == stamp && record.signed_in && record.ended.is_none() && *keychain == Keychain::Missing => {
+            SignInRecord { signed_in: true, ended: Some(Ended { announced: true, ..u.ended.clone() }) }
         }
         _ => record.clone(),
     }
@@ -2711,22 +2733,36 @@ mod tests {
         // The entry went; the standing check showed the ending (toast and
         // all) but couldn't write the record, which still says signed in
         // with no ending.
-        let disk = SignInRecord::signed_in();
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        let disk = read_record(&path);
         let (first, write) = standing(&disk, &Keychain::Missing, NOW);
-        let Standing::Gone { ended, toast: true } = first else { panic!("{first:?}") };
-        assert!(write.is_some(), "a write was due, and failed");
+        let Standing::Gone { toast: true, .. } = first else { panic!("{first:?}") };
+        let written = write.expect("a write was due, and failed");
+        let unwritten = Unwritten { ended: written.ended.clone().unwrap(), stamp: record_stamp(&path) };
         // The next check keeps that ending: no toast, the same time, and the
         // record to write again.
-        let kept = with_shown(&disk, Some(&ended), &Keychain::Missing);
+        let kept = with_unwritten(&disk, Some(&unwritten), record_stamp(&path), &Keychain::Missing);
         let (again, _) = standing(&kept, &Keychain::Missing, "later");
-        assert_eq!(again, Standing::Gone { ended: Ended { announced: true, ..ended.clone() }, toast: false });
-        assert_ne!(kept, disk, "still to be written");
-        // A record that has its own ending, says signed out, or an entry
-        // that is there: as it is.
+        assert_eq!(again, Standing::Gone { ended: unwritten.ended.clone(), toast: false });
+        assert_eq!(kept, written, "still to be written");
+        // Another sign-in since rewrote the record (same content, another
+        // file), then its entry went too: its own loss, announced and dated
+        // anew.
+        std::thread::sleep(Duration::from_millis(20));
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        let fresh = with_unwritten(&read_record(&path), Some(&unwritten), record_stamp(&path), &Keychain::Missing);
+        assert_eq!(fresh, SignInRecord::signed_in());
+        let (new_loss, _) = standing(&fresh, &Keychain::Missing, "later");
+        assert!(matches!(new_loss, Standing::Gone { ended: Ended { ref at, .. }, toast: true } if at == "later"));
+        // A record that says signed out, or an entry that is there: as it is.
+        let stamp = record_stamp(&path);
+        let unwritten = Unwritten { stamp, ..unwritten };
         let out = SignInRecord::signed_out();
-        assert_eq!(with_shown(&out, Some(&ended), &Keychain::Missing), out);
-        assert_eq!(with_shown(&disk, Some(&ended), &present()), disk);
-        assert_eq!(with_shown(&disk, None, &Keychain::Missing), disk);
+        assert_eq!(with_unwritten(&out, Some(&unwritten), stamp, &Keychain::Missing), out);
+        assert_eq!(with_unwritten(&disk, Some(&unwritten), stamp, &present()), disk);
+        assert_eq!(with_unwritten(&disk, None, stamp, &Keychain::Missing), disk);
     }
 
     #[test]
