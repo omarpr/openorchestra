@@ -765,11 +765,16 @@ Regression (visual, in an isolated scratch app: own `.app` copy, own
       renders.
 - [ ] A language server starts for a Rust or TypeScript file (Dec 9's
       `lsp_http` path).
-- [ ] Without a `linear-sign-in.json` record in the scratch `HOME`:
-      Settings → Factory shows "Not signed in" with no warning, New Task
-      has no Linear warning, and no toast appears. (Note what the scratch
-      `HOME`'s Keychain lookup returns, "no entry" or "unreadable", and
-      say so in the PR; don't assume it.)
+- [ ] Note what the scratch `HOME`'s Keychain lookup returns, "no entry"
+      or "unreadable", and say so in the PR; don't assume it. The next
+      three checks need "no entry".
+- [ ] Without a `linear-sign-in.json` record in the scratch `HOME`, and
+      the lookup saying "no entry": Settings → Factory shows "Not signed
+      in" with no warning, New Task has no Linear warning, and no toast
+      appears.
+- [ ] If the lookup says "unreadable" instead: a toast and the warning
+      line in New Task and Settings say the sign-in couldn't be read from
+      the Keychain (`Standing::Unreadable`), and nothing is deleted.
 - [ ] With a planted record `{"signed_in": true, "ended": null}` and no
       Keychain sign-in: a toast says the Linear sign-in is gone, New Task
       shows the warning line with a Sign in with Linear button (also with
