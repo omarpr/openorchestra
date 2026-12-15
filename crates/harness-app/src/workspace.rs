@@ -1512,6 +1512,7 @@ mod factory_ci_watch;
 mod factory_stalls;
 mod factory_controls;
 mod linear;
+mod linear_auth;
 mod github_issues;
 mod workflow_chat;
 mod workflow_edit;

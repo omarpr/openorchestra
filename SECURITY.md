@@ -41,11 +41,15 @@ openOrchestra runs entirely on your Mac. The parts most worth a look:
   projects whose code you trust.
 - **The software factory** (`crates/factory` and the `factory_*` modules in
   `crates/harness-app`): see the next section.
-- **The Linear sign-in** (`crates/linear`, `crates/harness-app/src/linear_http.rs`
-  and `workspace/linear.rs`): OAuth through Linear's official MCP server. The
-  session is kept in the macOS Keychain (Credential Manager on Windows), and the
-  app's only network HTTP client sends to `https` hosts on `linear.app` alone,
-  following no redirect. Nothing is sent before you sign in.
+- **The Linear sign-in** (`crates/linear`, `crates/harness-app/src/linear_http.rs`,
+  `workspace/linear.rs` and `workspace/linear_auth.rs`): OAuth through Linear's
+  official MCP server. The session is kept in the macOS Keychain (Credential
+  Manager on Windows), and the app's only network HTTP client sends to `https`
+  hosts on `linear.app` alone, following no redirect. Nothing is sent before you
+  sign in. `~/.openorchestra/linear-sign-in.json` records whether you signed in and,
+  when a sign-in ended, why, when, whether the app has said so, and (when known)
+  a SHA-256 digest that recognizes the session Linear refused. It never holds a
+  token, and tokens are never logged or shown.
 - **State under `~/.openorchestra`**: everything the app writes there, outside
   your worktrees, is readable by you only, and files and folders an older
   build left open are tightened at the next launch. Files the app keeps in

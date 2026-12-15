@@ -622,26 +622,57 @@ impl HarnessWorkspace {
                 );
 
             // ---- Linear: sign in, and the label New Task lists ---------------
-            let signed_in = self.linear.signed_in == Some(true);
+            // A saved sign-in that can't be read right now is kept, but shown
+            // as the warning, with Sign in to replace it.
+            let signed_in = self.linear.signed_in == Some(true) && self.linear.unreadable.is_none();
+            // A sign-in that is gone says why, not just "Not signed in".
+            let warning = self.linear.warning();
             let (status, action) = if self.linear.signing_in {
-                ("Signing in…", None)
+                ("Signing in…".to_string(), None)
             } else if signed_in {
-                ("Signed in to Linear", Some("Sign out"))
+                ("Signed in to Linear".to_string(), Some("Sign out"))
+            } else if let Some(warning) = warning.clone() {
+                (warning, Some("Sign in with Linear"))
             } else {
-                ("Not signed in", Some("Sign in with Linear"))
+                ("Not signed in".to_string(), Some("Sign in with Linear"))
             };
+            let ended_at = (!signed_in && self.linear.unreadable.is_none())
+                .then_some(self.linear.ended.as_ref())
+                .flatten()
+                .and_then(|ended| crate::workspace::linear_auth::ended_at_label(&ended.at))
+                .map(|at| format!("Since {at}. New Task can't list Linear tickets and runs can't comment on them until you sign in again."));
             let mut row = div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .pb_1()
-                .child(div().flex_1().text_sm().text_color(hx.tx0).child(status));
-            if let Some(action) = action {
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(if warning.is_some() && !signed_in { hx.amber } else { hx.tx0 })
+                        .child(status),
+                );
+            // A sign-in that ended also offers Sign out, which clears the
+            // warning without signing in again. Not for an entry that can't
+            // be read: only signing in again replaces it.
+            let sign_out_too = !signed_in
+                && !self.linear.signing_in
+                && self.linear.unreadable.is_none()
+                && self.linear.ended.is_some();
+            let buttons = action
+                .map(|action| (action, "linear-sign-in-out", signed_in))
+                .into_iter()
+                .chain(sign_out_too.then_some(("Sign out", "linear-sign-out", true)));
+            for (action, id, signs_out) in buttons {
+                // The extra Sign out goes once it works (it only shows while
+                // a lost sign-in is shown): the keyboard moves first.
+                let goes = id == "linear-sign-out";
                 // A real focus target, reached by Tab like Settings' other
                 // controls, in the plain bordered button style.
                 row = row.child(
                     focus
-                        .scroll_button("linear-sign-in-out", action, hx, cx)
+                        .scroll_button(id, action, hx, cx)
                         .px_3()
                         .py_1()
                         .rounded_md()
@@ -653,9 +684,12 @@ impl HarnessWorkspace {
                         .cursor_pointer()
                         .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
                         .child(action)
-                        .on_click(cx.listener(move |ws, _, _, cx| {
+                        .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
-                            if signed_in {
+                            if signs_out {
+                                if goes {
+                                    ws.focus_section_tab(SettingsSection::Factory, window, cx);
+                                }
                                 ws.linear_sign_out(cx);
                             } else {
                                 ws.linear_sign_in(cx);
@@ -706,6 +740,7 @@ impl HarnessWorkspace {
             body = body
                 .child(section_title("Linear"))
                 .child(row)
+                .children(ended_at.map(|at| div().pb_1().text_xs().text_color(hx.tx2).child(at)))
                 .child(hint(
                     "Picking tickets in New Task and commenting on them calls Linear's servers. Nothing is sent until you sign in.",
                     hx,

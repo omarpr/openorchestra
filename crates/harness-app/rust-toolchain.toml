@@ -1,4 +1,4 @@
-# Pinned to the toolchain zed declares at the pinned rev (v1.31.0's
+# Pinned to the toolchain zed declares at the pinned rev (v1.32.0's
 # rust-toolchain.toml): its crates use language and std features newer
 # than older stable releases. Scoped to this crate, so the headless
 # workspace crates keep building on whatever stable is installed.

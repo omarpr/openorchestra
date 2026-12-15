@@ -1,4 +1,4 @@
-# Zed's rpc crate at the pinned rev (v1.31.0, d62d34e7), with Zed's own fix
+# Zed's rpc crate at the pinned rev (v1.32.0, 53049128; unchanged since v1.31.0), with Zed's own fix
 # for GHSA-c38w-74pg-36hr applied: rsa 0.9 -> 0.10 in src/auth.rs, from
 # zed-industries/zed@c486b4eb19 ("Update Rust crate rsa to 0.10 [SECURITY]").
 # Used through [patch] in ../../Cargo.toml. Drop this copy, and the patch, when
@@ -23,13 +23,13 @@ test-support = ["collections/test-support", "gpui/test-support", "proto/test-sup
 anyhow = "1.0.86"
 async-tungstenite = "0.33"
 base64 = "0.22"
-collections = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+collections = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 futures = "0.3.34"
 getrandom = { version = "0.4", features = ["sys_rng"] }
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", optional = true }
-gpui_util = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e", optional = true }
+gpui_util = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 parking_lot = "0.12.1"
-proto = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+proto = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng", "thread_rng"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 serde = { version = "1.0", features = ["rc"] }

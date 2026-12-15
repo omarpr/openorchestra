@@ -367,6 +367,9 @@ impl HarnessWorkspace {
         // Cleared here too, as the search skips it while gh is signed out.
         self.github.reset();
         self.linear_search(cx);
+        // The sign-in may have gone since launch (another instance, an
+        // older build): say so here, where its tickets are missed.
+        self.linear_check_signed_in(cx);
         self.github_search(cx);
         // gh may have been offline at launch or signed in since; once it
         // reads as ready, the check searches the dialog itself.

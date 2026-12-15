@@ -5,9 +5,19 @@
 # own Cargo.lock, so the headless crates (worktrees, forge, status-watch) keep a
 # fast, small build graph.
 #
-# Zed pin: tag v1.31.0 = commit d62d34e7670e83f6972ce583a54530bab66e8d9e
+# Zed pin: tag v1.32.0 = commit 53049128656d3c46bf910399794d78b2ae83c10e
 # (latest stable release tag at time of writing). Upgrade deliberately; keep all
 # zed crates on the same rev (§3.1 of docs/architecture.md).
+#
+# Held back in Cargo.lock: a plain `cargo update` takes releases that zed's
+# own code at this rev does not compile against, so after one run
+#   cargo update -p rust-embed --precise 8.11.0
+#   cargo update -p rust-embed-impl --precise 8.11.0
+#   cargo update -p rust-embed-utils --precise 8.11.0
+#   cargo update -p yawc --precise 0.4.2
+# rust-embed 8.14 drops what util's `fs_embed!` (assets, grammars) expands
+# to, and yawc 0.4.4 drops `WebSocketBuilder::with_connector`
+# (cloud_api_client). Both are zed's own lockfile versions.
 
 [package]
 name = "harness-app"
@@ -41,38 +51,38 @@ futures = "0.3"
 # to zed's notify fork, the same one status-watch resolves.
 notify = "8"
 url = "2.5"
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Platform entry point (Application constructor) — new split at v1.11.x; the
 # features mirror what zed's own gpui examples enable.
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e", features = ["font-kit", "wayland", "x11"] }
 # Zed's terminal model crate (pty + alacritty state machine). GPL-3.0-or-later.
-terminal = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+terminal = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Required globals for `terminal`:
-settings = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-theme = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-theme_settings = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-release_channel = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+settings = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+theme = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+theme_settings = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+release_channel = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # `debug-embed`: since v1.2x zed's debug builds read their embedded assets
 # (default settings, keymaps, icons, grammars' queries) from "the checkout that
 # built this binary", found by walking up to the first `.git`. For us that is
 # the openOrchestra repo, which has no zed `assets/`, so a debug build panicked
 # at startup on `settings/default.json`. Embedding at compile time, as release
 # builds always do, makes `make run` self-contained again.
-util = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", features = ["debug-embed"] }
+util = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e", features = ["debug-embed"] }
 
 # The editor cone (§8 R1 — retired by Spike 3). `language` gives us the
 # LanguageRegistry the hosted Workspace's Project uses; we register exactly one
 # grammar (tree-sitter-rust) into it rather than pulling zed's eighteen (§3.2).
-editor = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-language = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+editor = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+language = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Language configs + highlight queries as embedded assets. Small and data-only:
 # depending on it does NOT pull the eighteen native grammars (that is the
 # languages crate's load-grammars feature, which stays off — §3.2).
-grammars = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+grammars = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # zed's embedded asset tree (SVG icons, fonts). Without an asset source every
 # ui::Icon inside the hosted workspace — file-type icons, chevrons, search bar
 # buttons — silently draws nothing.
-assets = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+assets = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 tree-sitter-rust = "0.24.2"
 # The rest of the curated grammar set (§3.2 revised: a curated set, not one,
 # not eighteen). Versions pinned to zed's own Cargo.lock so the queries in the
@@ -135,73 +145,73 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 # Proper terminal view (pty sizing, input, IME, scrollback, selection) replacing
 # the custom renderer. workspace + project are already compiled transitively by
 # `editor`; terminal_view references them via weak handles (no real Workspace).
-terminal_view = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-workspace = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-project = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+terminal_view = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+workspace = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+project = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 
 # Spike 5 (§3.6, R10): hosting a real zed Workspace inside our own chrome.
 # These are the pieces AppState/Workspace::new need constructed directly, plus
 # the navigation crates the N-track hangs off.
-fs = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-client = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-clock = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-http_client = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+fs = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+client = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+clock = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+http_client = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Linear's MCP server: Zed's MCP client (HTTP transport + OAuth) over Zed's
 # reqwest client, which only `linear_http` hands out (wrapped so it reaches
 # linear.app alone); everything else keeps the blocked client.
-context_server = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-reqwest_client = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-node_runtime = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+context_server = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+reqwest_client = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+node_runtime = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # `test-support` only to reach `Session::test()` — see workspace_host.rs for
 # why a fresh, history-less session is the semantically correct choice here.
-session = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", features = ["test-support"] }
-project_panel = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-file_finder = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
-search = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+session = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e", features = ["test-support"] }
+project_panel = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+file_finder = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
+search = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # project_panel's actions live here, not in the panel crate itself.
-zed_actions = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+zed_actions = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # For menu::Cancel — escape must close pickers (file finder) or ⌘P traps you.
-menu = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+menu = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # The channel type NodeRuntime's options arrive on (zed's own watch crate).
-watch = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+watch = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # For git::Blame — the gutter-blame toggle action lives in the git crate.
-git = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+git = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Rendered .md preview in the diff panel — zed's own renderer, so previews
 # match the editor rather than a hand-rolled approximation.
-markdown = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+markdown = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Native git/diff INSIDE the editor: project-diff view, git panel, and editor
 # gutter change-bars. Additive to our custom review panel. Auto-attaches to the
 # hosted Workspace via git_ui::init's observe_new hook. Already compiled
 # transitively, so declaring it just makes it nameable.
-git_ui = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+git_ui = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Only for `language_model::init` — the git panel's constructor reads the
 # LanguageModelRegistry global and `App::global` panics when it is unset, so
 # the panel cannot dock without it. init installs an empty registry and nothing
 # more; zed's `language_models` crate (the actual providers) stays out of the
 # cone. Already compiled transitively via git_ui, so declaring it costs nothing.
-language_model = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+language_model = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Native, live, code-highlighted Markdown preview as an editor pane item —
 # distinct from the diff-panel disk-content preview above.
-markdown_preview = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+markdown_preview = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # zed's component library (IconButton, IconName, Tooltip). Needed because the
 # Markdown preview "eye" button is NOT reusable: zed keeps it in its *binary*
 # crate (zed/src/zed/quick_action_bar/preview.rs), so we rebuild it against the
 # public API instead of depending on it. Already compiled transitively (editor
 # and workspace both use it), so declaring it just makes it nameable.
-ui = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+ui = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 # Zed's breadcrumb trail (file path › enclosing symbol) as a PrimaryLeft toolbar
 # item. Not cosmetic: `Toolbar::render` right-aligns the PrimaryRight group with
 # `justify_between`, which only pushes right when a LEFT item exists. With none,
 # the group collapses to the left edge and takes the Markdown preview eye with
 # it — zed always installs this item in its own pane init, and we did not.
-breadcrumbs = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e" }
+breadcrumbs = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e" }
 
 # N2 (§12): language adapters + all built-in native grammars. Enabling
 # `load-grammars` lets `languages::init` register the grammars directly against
 # Zed's full configs, keeping `manifest_name` (`Cargo.toml`, `pyproject.toml`),
 # `context_provider`, and `toolchain_provider` intact instead of shadowing them
 # with a second `languages.add` pass.
-languages = { git = "https://github.com/zed-industries/zed.git", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false, features = ["load-grammars"] }
+languages = { git = "https://github.com/zed-industries/zed.git", rev = "53049128656d3c46bf910399794d78b2ae83c10e", default-features = false, features = ["load-grammars"] }
 
 anyhow = "1"
 semver = "1"
@@ -226,16 +236,16 @@ libc = "0.2"
 # Per-process CPU/RSS sampling for the sidebar resource band. 0.37.2 is already
 # resolved in this lockfile via the zed cone, so pinning here adds no new copy.
 sysinfo = "0.37"
-# Local UTC offset for the factory board's timestamps. 0.4.42 is already
+# Local UTC offset for the factory board's timestamps. 0.4.46 is already
 # resolved in this lockfile via the zed cone, so this adds no new copy.
 chrono = "0.4"
 # This Mac's IANA zone name, to tell a usage limit's named reset zone from
-# its own. 0.1.64 is already resolved in this lockfile through chrono, so
+# its own. 0.1.65 is already resolved in this lockfile through chrono, so
 # this adds no new copy.
 iana-time-zone = "0.1"
 # Only to name `Platform::update_jump_list`'s argument type in the link
 # routing wrapper (link_routing/platform.rs); gpui doesn't re-export it.
-# 1.16.1 is already resolved in this lockfile through gpui.
+# 1.16.6 is already resolved in this lockfile through gpui.
 smallvec = "1"
 # Shell-quoting for paths dropped onto a terminal pane. Same version zed's own
 # `terminal_view` pins, so a dropped path is quoted here exactly as zed would
@@ -251,14 +261,18 @@ image = { version = "0.25", default-features = false, features = ["webp", "bmp",
 # none of its image/svg renderers are needed.
 qrcode = { version = "0.14.1", default-features = false }
 tempfile = "3"
+# To implement context_server's `OAuthTokenProvider` (an async trait) for the
+# app's own Linear token provider. 0.1.92 is already resolved in this
+# lockfile via the zed cone, so this adds no new copy.
+async-trait = "0.1"
 
 # Zed's workspace [patch.crates-io] entries do NOT propagate to out-of-tree
 # consumers, so we replicate the ones inside our dependency cone (from zed's
 # root Cargo.toml at the pinned rev). calloop and the rest follow the
-# revs zed itself pins at v1.31.0. windows-capture (via zed-scap) only
+# revs zed itself pins at v1.32.0. windows-capture (via zed-scap) only
 # compiles on Windows, so it is untested here — replicated for lock fidelity.
 [patch.crates-io]
-# Mirrors zed's own [patch.crates-io] at the pinned rev (v1.31.0). Entries for
+# Mirrors zed's own [patch.crates-io] at the pinned rev (v1.32.0). Entries for
 # crates outside our cone (cpal, crash-context) are left out, and zed's
 # `scratch` patch is a path inside its repo, so it cannot be replicated.
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
