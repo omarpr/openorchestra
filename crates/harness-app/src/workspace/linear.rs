@@ -789,6 +789,10 @@ pub(crate) struct LinearState {
     pub(crate) ended: Option<linear_auth::Ended>,
     /// The saved sign-in exists but can't be read: why.
     pub(crate) unreadable: Option<String>,
+    /// How many standing checks found the saved sign-in unreadable: a
+    /// search or pick notes it as it starts, so its answer clears only a
+    /// failure from before it began ([`Self::verified`]).
+    read_failures: u64,
     /// The open connection, kept between the picker's calls.
     conn: Option<LinearConn>,
     /// The connect under way, shared by every call that needs it, so only
@@ -986,6 +990,7 @@ impl LinearState {
                 self.unreadable = None;
             }
             Standing::Unreadable(e) => {
+                self.read_failures += 1;
                 if self.unreadable.as_ref() != Some(&e) {
                     log::warn!("couldn't read the Linear sign-in from the Keychain: {e}");
                     toast = Some(format!("Couldn't read the Linear sign-in from the Keychain ({e})."));
@@ -1001,9 +1006,12 @@ impl LinearState {
     /// the one in use ([`SavedCheck`]), so an earlier failed read's warning
     /// is moot. This and the standing check are what refresh `unreadable`;
     /// an earlier sign-in's answer never gets here (its search or pick was
-    /// dropped). Nothing else changes.
-    fn verified(&mut self) {
-        if self.signed_in == Some(true) {
+    /// dropped). `reads` is [`Self::read_failures`] as the search or pick
+    /// began: a failed read since (while it waited for Linear) is newer than
+    /// the read its requests made, so its warning stays. Nothing else
+    /// changes.
+    fn verified(&mut self, reads: u64) {
+        if self.signed_in == Some(true) && self.read_failures == reads {
             self.unreadable = None;
         }
     }
@@ -1487,6 +1495,7 @@ impl super::HarnessWorkspace {
         let label = self.prefs.linear_label.clone();
         self.linear.seq += 1;
         let seq = self.linear.seq;
+        let reads = self.linear.read_failures;
         if !super::github_issues::query_targets(&query, true).linear {
             // `#123` is GitHub's: no stale Linear rows, and any search in
             // flight is dropped by the seq bump above.
@@ -1544,7 +1553,7 @@ impl super::HarnessWorkspace {
                         ws.linear.highlight = 0;
                         ws.linear.list_scroll.scroll_to_item(0);
                         ws.linear_enrich(cx);
-                        ws.linear.verified();
+                        ws.linear.verified(reads);
                     }
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -1664,6 +1673,7 @@ impl super::HarnessWorkspace {
         self.github.cancel();
         self.linear.seq += 1;
         let seq = self.linear.seq;
+        let reads = self.linear.read_failures;
         self.linear.loading = true;
         self.linear.note = None;
         let conn = self.linear_conn(cx);
@@ -1699,12 +1709,12 @@ impl super::HarnessWorkspace {
                     Ok(Some(ticket)) => {
                         ws.linear.blockers.insert(ticket.identifier.clone(), ticket.blocked_by.clone());
                         ws.apply_picked(Picked::Linear(ticket), window, cx);
-                        ws.linear.verified();
+                        ws.linear.verified(reads);
                     }
                     Ok(None) => {
                         ws.linear.note = Some(format!("Linear has no ticket {identifier}."));
                         ws.linear.none_found = false;
-                        ws.linear.verified();
+                        ws.linear.verified(reads);
                     }
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -3290,12 +3300,21 @@ mod tests {
         let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
         linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
         assert!(linear.warning().is_some());
-        linear.verified();
+        let reads = linear.read_failures;
+        linear.verified(reads);
         assert_eq!(linear.warning(), None);
+        // A search begins (its read is good), then a standing check fails to
+        // read while it waits for Linear: its answer leaves that newer
+        // warning in place.
+        let reads = linear.read_failures;
+        linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
+        linear.verified(reads);
+        assert!(linear.warning().is_some(), "a failure newer than the search stays");
         // Not signed in: a failed read's warning stays (nothing was verified).
         let mut linear = LinearState { signed_in: Some(false), ..Default::default() };
         linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
-        linear.verified();
+        let reads = linear.read_failures;
+        linear.verified(reads);
         assert!(linear.warning().is_some());
     }
 }
