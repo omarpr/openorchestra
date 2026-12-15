@@ -2112,7 +2112,17 @@ mod tests {
         assert!(waited.is_err());
         assert_eq!(sleeps.load(Ordering::SeqCst), LOCK_TRIES as usize);
         drop(held);
-        assert!(CredentialLock::try_take(&path).unwrap().is_some(), "free again");
+        // Free again. Another test's process, forked while the lock was
+        // held, keeps a copy of its descriptor until it execs (the file is
+        // close-on-exec), so allow a moment, as any waiter would.
+        let free = (0..400).any(|_| {
+            let taken = CredentialLock::try_take(&path).unwrap().is_some();
+            if !taken {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            taken
+        });
+        assert!(free, "free again");
     }
 
     type OnRead = Box<dyn FnMut(&mut SavedRead) + Send>;
