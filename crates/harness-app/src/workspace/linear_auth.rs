@@ -700,8 +700,17 @@ impl LinearTokens {
                 }
                 SavedCheck::Same
             }
-            // Kept in memory, as before: tried again before the next call.
-            Saved::Unreadable(e) | Saved::Failed(e) => {
+            // The compare's read failed: which session is saved isn't known
+            // now, so nothing is sent. The renewal stays in memory, saved on
+            // a later check.
+            Saved::Unreadable(e) => {
+                log::warn!("couldn't re-read the Linear sign-in to save its renewal ({e})");
+                SavedCheck::Unverified(e)
+            }
+            // Read, but the write failed: the saved session is still the one
+            // the renewal came from. Kept in memory, tried again before the
+            // next call.
+            Saved::Failed(e) => {
                 log::warn!("still couldn't save the renewed Linear sign-in ({e})");
                 SavedCheck::Same
             }
@@ -2762,6 +2771,35 @@ mod tests {
         assert_eq!(sent.status().as_u16(), 200);
         assert_eq!(http.calls.load(Ordering::SeqCst), 1);
         assert_eq!(t.access_token().as_deref(), Some("a7"));
+    }
+
+    #[test]
+    fn a_failed_read_while_saving_a_stuck_renewal_sends_nothing() {
+        // A renewal (r2) couldn't be saved. The next check reads r1 (the one
+        // it came from), but the compare-and-save's own read fails: the
+        // saved session isn't verified, so nothing is sent, and the renewal
+        // stays for a later check to save.
+        let s = session(Some("r1"), "a1");
+        let store = FakeStore::holding(Some(s.clone()));
+        store.refuse_writes.store(true, Ordering::SeqCst);
+        let http = linear(renewed);
+        let t = tokens(&store, &http, s);
+        assert!(futures::executor::block_on(t.try_refresh()).unwrap());
+        store.refuse_writes.store(false, Ordering::SeqCst);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        *store.on_read.lock().unwrap() = Some(Box::new(move |saved| {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                *saved = Err("locked".into());
+            }
+        }));
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Unverified("locked".into()));
+        assert_eq!(t.access_token().as_deref(), Some("a2"), "kept in memory");
+        // Readable again: saved now.
+        *store.on_read.lock().unwrap() = None;
+        store.set(Ok(Some(session(Some("r1"), "a1"))));
+        assert_eq!(futures::executor::block_on(t.check_saved()), SavedCheck::Same);
+        assert_eq!(store.refresh_token().as_deref(), Some("r2"));
     }
 
     #[test]
