@@ -996,6 +996,18 @@ impl LinearState {
         (toast, was != Some(true) && signed_in)
     }
 
+    /// A search or pick of the current sign-in got Linear's answer. Its
+    /// requests went out only after reading the saved sign-in and finding it
+    /// the one in use ([`SavedCheck`]), so an earlier failed read's warning
+    /// is moot. This and the standing check are what refresh `unreadable`;
+    /// an earlier sign-in's answer never gets here (its search or pick was
+    /// dropped). Nothing else changes.
+    fn verified(&mut self) {
+        if self.signed_in == Some(true) {
+            self.unreadable = None;
+        }
+    }
+
     /// A cleanup found another sign-in saved (another instance's) and the
     /// next call uses it: signed in, with no warning from before (an
     /// earlier failed read included).
@@ -1528,6 +1540,7 @@ impl super::HarnessWorkspace {
                         ws.linear.highlight = 0;
                         ws.linear.list_scroll.scroll_to_item(0);
                         ws.linear_enrich(cx);
+                        ws.linear.verified();
                     }
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -1682,10 +1695,12 @@ impl super::HarnessWorkspace {
                     Ok(Some(ticket)) => {
                         ws.linear.blockers.insert(ticket.identifier.clone(), ticket.blocked_by.clone());
                         ws.apply_picked(Picked::Linear(ticket), window, cx);
+                        ws.linear.verified();
                     }
                     Ok(None) => {
                         ws.linear.note = Some(format!("Linear has no ticket {identifier}."));
                         ws.linear.none_found = false;
+                        ws.linear.verified();
                     }
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -3262,5 +3277,21 @@ mod tests {
         linear.end_sign_in();
         linear.adopted();
         assert_eq!((linear.signed_in, linear.warning()), (Some(true), None));
+    }
+
+    #[test]
+    fn an_answered_call_clears_an_earlier_failed_read() {
+        // A read failed while signed in; then a search got Linear's answer,
+        // which only goes out after a good read: the warning goes.
+        let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
+        linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
+        assert!(linear.warning().is_some());
+        linear.verified();
+        assert_eq!(linear.warning(), None);
+        // Not signed in: a failed read's warning stays (nothing was verified).
+        let mut linear = LinearState { signed_in: Some(false), ..Default::default() };
+        linear.apply_standing(linear_auth::Standing::Unreadable("locked".into()));
+        linear.verified();
+        assert!(linear.warning().is_some());
     }
 }
