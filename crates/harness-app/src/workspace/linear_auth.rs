@@ -937,13 +937,19 @@ impl LinearTokens {
         // No refresh token is no ending by itself (a renewal Zed asks for
         // ahead of a call, offline say): only Linear refusing the access
         // token is, which the transport says ([`Reporting`]).
-        if matches!(outcome, Refresh::Rejected { .. } | Refresh::Gone) {
-            // Final whatever the transport does next: no renewal follows.
-            self.report(classify(Some(&any_challenge()), Some(&outcome), None));
+        let ending = matches!(outcome, Refresh::Rejected { .. } | Refresh::Gone)
+            .then(|| classify(Some(&any_challenge()), Some(&outcome), None));
+        {
+            let mut log = self.log.lock().unwrap();
+            log.generation += 1;
+            log.last = Some(outcome);
         }
-        let mut log = self.log.lock().unwrap();
-        log.generation += 1;
-        log.last = Some(outcome);
+        // Said once the renewal is logged, so whoever hears it sees the
+        // renewal finished. Final whatever the transport does next: no
+        // renewal follows.
+        if let Some(ending) = ending {
+            self.report(ending);
+        }
         renewed
     }
 }
