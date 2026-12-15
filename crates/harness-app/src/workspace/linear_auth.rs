@@ -1470,12 +1470,13 @@ pub(crate) struct Unwritten {
     pub(crate) stamp: RecordStamp,
 }
 
-/// Which record file is there: when it was last changed and, on Unix, the
-/// file itself (device and inode). Every write renames a new file over the
+/// Which record file is there: when it was last changed and the file
+/// itself (device and inode). Every write renames a new file over the
 /// record, a different file from the one it replaces, so a sign-in made
 /// since (here or elsewhere) has another stamp even within the same clock
-/// tick.
+/// tick. Unix only: see [`record_stamp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct RecordStamp {
     modified: SystemTime,
     file: (u64, u64),
@@ -1483,17 +1484,22 @@ pub(crate) struct RecordStamp {
 
 /// The record file's stamp, `None` when there is none or it can't be
 /// read: a kept ending is then never reused (announcing a loss twice is
-/// better than hiding another).
+/// better than hiding another). Always `None` off Unix: Windows has no
+/// file id in stable std, and a file renamed over the record can take the
+/// old one's creation time (NTFS tunneling), so the change time alone
+/// can't tell another sign-in's record from this one.
 pub(crate) fn record_stamp(path: &Path) -> Option<RecordStamp> {
-    let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let file = {
+    {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+        let meta = std::fs::metadata(path).ok()?;
+        Some(RecordStamp { modified: meta.modified().ok()?, file: (meta.dev(), meta.ino()) })
+    }
     #[cfg(not(unix))]
-    let file = (0, 0);
-    Some(RecordStamp { modified: meta.modified().ok()?, file })
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// `record`, with the ending a failed write left unwritten (`unwritten`),
@@ -2760,6 +2766,7 @@ mod tests {
         assert_eq!(store.removes.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_ending_whose_record_was_not_written_is_not_announced_again() {
         // The entry went; the standing check showed the ending (toast and
@@ -2809,6 +2816,33 @@ mod tests {
         // A stamp that can't be read now (the file gone, or unreadable) is
         // never the same file: announced anew.
         assert_eq!(with_unwritten(&disk, Some(&unwritten), None, &Keychain::Missing), disk);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn off_unix_an_unwritten_ending_is_never_reused() {
+        // No stamp off Unix, so a kept ending is never reused, even for a
+        // record rewritten with the very time the old one had: a loss whose
+        // record couldn't be written may be announced again, but another
+        // sign-in's loss is never hidden.
+        let dir = tempfile::tempdir().unwrap();
+        let path = record_path(dir.path());
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_record(&path, &SignInRecord::signed_in()).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert_eq!(record_stamp(&path), None);
+        let record = SignInRecord::signed_in();
+        let (shown, _) = standing(&record, &Keychain::Missing, NOW);
+        let Standing::Gone { ended, toast: true } = shown else { panic!("{shown:?}") };
+        // An ending kept by a check that did have a stamp (none can, here):
+        // still not reused once the stamp can't be had.
+        let unwritten = Unwritten { ended: ended.clone(), stamp: RecordStamp { modified, file: (0, 0) } };
+        let kept = with_unwritten(&record, Some(&unwritten), record_stamp(&path), &Keychain::Missing);
+        assert_eq!(kept, record);
+        let (again, _) = standing(&kept, &Keychain::Missing, "later");
+        assert!(matches!(again, Standing::Gone { toast: true, ended: Ended { ref at, .. } } if at == "later"));
+        assert_eq!(ended.at, NOW);
     }
 
     #[cfg(unix)]
