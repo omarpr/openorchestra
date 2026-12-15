@@ -1380,7 +1380,7 @@ impl super::HarnessWorkspace {
             .or_else(|| (kept != disk).then(|| record.clone()))
             .filter(|record| linear_auth::write_record(&path, record).is_err())
             .and_then(|record| record.ended)
-            .map(|ended| linear_auth::Unwritten { ended, stamp: linear_auth::record_stamp(&path) });
+            .and_then(|ended| Some(linear_auth::Unwritten { ended, stamp: linear_auth::record_stamp(&path)? }));
         self.linear.unwritten = linear_auth::keep_unwritten(self.linear.unwritten.take(), &standing, failed);
         let (toast, search) = self.linear.apply_standing(standing);
         if let Some(toast) = toast {
