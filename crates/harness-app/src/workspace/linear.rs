@@ -868,6 +868,24 @@ impl LinearState {
     /// ([`Self::finish_sign_out`]), and a comment the old sign-in stopped
     /// meanwhile is not sent again ([`comment_fate`]) while the entry is
     /// still being removed.
+    /// A sign-in just made here: nothing of an earlier one carries over,
+    /// even when its record couldn't be written.
+    fn signed_in_anew(&mut self) {
+        // Connections of an earlier sign-in end with it.
+        self.epoch.end();
+        self.drop_sign_in();
+        // The new sign-in may be another workspace.
+        self.label_colors.clear();
+        self.avatars.clear();
+        self.signed_in = Some(true);
+        self.ended = None;
+        self.unreadable = None;
+        // The new session is no earlier ending's, and its loss (if it goes)
+        // is its own: announced and dated anew.
+        self.refusals.clear();
+        self.unwritten = None;
+    }
+
     fn begin_sign_out(&mut self) {
         self.stopped = self.epoch.current();
         self.signing_out += 1;
@@ -1418,17 +1436,7 @@ impl super::HarnessWorkspace {
                 ws.linear.signing_in = false;
                 match result {
                     Ok(unrecorded) => {
-                        // Connections of an earlier sign-in end with it.
-                        ws.linear.epoch.end();
-                        ws.linear.drop_sign_in();
-                        // The new sign-in may be another workspace.
-                        ws.linear.label_colors.clear();
-                        ws.linear.avatars.clear();
-                        ws.linear.signed_in = Some(true);
-                        ws.linear.ended = None;
-                        ws.linear.unreadable = None;
-                        // The new session is no earlier ending's.
-                        ws.linear.refusals.clear();
+                        ws.linear.signed_in_anew();
                         match unrecorded {
                             None => ws.set_note("Signed in to Linear.".to_string()),
                             // Tried again by the standing check (now, at launch
@@ -3301,6 +3309,39 @@ mod tests {
         linear.end_sign_in();
         linear.adopted();
         assert_eq!((linear.signed_in, linear.warning()), (Some(true), None));
+    }
+
+    #[test]
+    fn a_new_sign_in_keeps_no_earlier_unwritten_ending() {
+        // An earlier loss whose record couldn't be written, then a sign-in
+        // here: that loss is not the new sign-in's.
+        let ended = linear_auth::Ended {
+            reason: "Linear ended the sign-in".into(),
+            at: "2026-12-15T00:00:00Z".into(),
+            announced: true,
+            refused: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = linear_auth::record_path(dir.path());
+        linear_auth::write_record(&path, &linear_auth::SignInRecord::signed_in()).unwrap();
+        let mut linear = LinearState {
+            signed_in: Some(false),
+            ended: Some(ended.clone()),
+            unwritten: linear_auth::record_stamp(&path).map(|stamp| linear_auth::Unwritten { ended, stamp }),
+            ..Default::default()
+        };
+        linear.signed_in_anew();
+        assert_eq!(linear.unwritten, None);
+        assert_eq!(linear.ended, None);
+        assert_eq!(linear.signed_in, Some(true));
+        // A check that can't read the Keychain right after doesn't bring it
+        // back.
+        let kept = linear_auth::keep_unwritten(
+            linear.unwritten.take(),
+            &linear_auth::Standing::Unreadable("locked".into()),
+            None,
+        );
+        assert_eq!(kept, None);
     }
 
     #[test]
