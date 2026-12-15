@@ -389,9 +389,11 @@ impl KeychainStore {
                     StoreOp::Load(reply) => {
                         // A refused session the Keychain kept is none: never
                         // sent or renewed again (one whose ending isn't
-                        // recorded yet too).
-                        let record = linear_auth::read_record(&linear_auth::record_path(&data_dir));
+                        // recorded yet too). The record is read after the
+                        // Keychain, so a refusal another instance recorded
+                        // while the Keychain was read is seen.
                         let read = load_session(cx).await;
+                        let record = linear_auth::read_record(&linear_auth::record_path(&data_dir));
                         let record = linear_auth::with_unrecorded(&record, &refusals, &read);
                         reply.send(linear_auth::usable(read, &record)).ok();
                     }
