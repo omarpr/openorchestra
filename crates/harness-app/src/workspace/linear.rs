@@ -1354,10 +1354,14 @@ impl super::HarnessWorkspace {
     /// ([`linear_auth::Unrecorded`]) merged in.
     fn linear_apply_standing(&mut self, saved: &linear_auth::SavedRead, cx: &mut gpui::Context<Self>) {
         let path = linear_auth::record_path(&self.data_dir);
-        let record = linear_auth::with_unrecorded(&linear_auth::read_record(&path), &self.linear.refusals, saved);
         let keychain = linear_auth::Keychain::of(saved);
+        let disk = linear_auth::read_record(&path);
+        // An ending shown before whose record couldn't be written: kept, so
+        // it isn't announced again, and written again now.
+        let shown = linear_auth::with_shown(&disk, self.linear.ended.as_ref(), &keychain);
+        let record = linear_auth::with_unrecorded(&shown, &self.linear.refusals, saved);
         let (standing, write) = linear_auth::standing(&record, &keychain, &linear_auth::now_rfc3339());
-        if let Some(record) = write {
+        if let Some(record) = write.or_else(|| (shown != disk).then(|| record.clone())) {
             linear_auth::write_record(&path, &record).ok();
         }
         let (toast, search) = self.linear.apply_standing(standing);

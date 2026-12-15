@@ -1460,6 +1460,20 @@ pub(crate) fn standing(record: &SignInRecord, keychain: &Keychain, now: &str) ->
     }
 }
 
+/// `record`, with the ending the app shows now (`shown`) when the record
+/// still says signed in with no ending and the entry is missing: an ending
+/// a standing check showed but couldn't write, kept so it is neither
+/// announced again nor dated again, and written on the next check. The
+/// record unchanged otherwise.
+pub(crate) fn with_shown(record: &SignInRecord, shown: Option<&Ended>, keychain: &Keychain) -> SignInRecord {
+    match shown {
+        Some(shown) if record.signed_in && record.ended.is_none() && *keychain == Keychain::Missing => {
+            SignInRecord { signed_in: true, ended: Some(Ended { announced: true, ..shown.clone() }) }
+        }
+        _ => record.clone(),
+    }
+}
+
 /// The saved sign-in as a connection may use it: a session whose ending
 /// `record` keeps (Linear refused it, and the Keychain didn't let it go) is
 /// none, so no call or renewal sends it again.
@@ -2680,6 +2694,29 @@ mod tests {
             AfterRejection::Unreadable(_)
         ));
         assert_eq!(store.removes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_ending_whose_record_was_not_written_is_not_announced_again() {
+        // The entry went; the standing check showed the ending (toast and
+        // all) but couldn't write the record, which still says signed in
+        // with no ending.
+        let disk = SignInRecord::signed_in();
+        let (first, write) = standing(&disk, &Keychain::Missing, NOW);
+        let Standing::Gone { ended, toast: true } = first else { panic!("{first:?}") };
+        assert!(write.is_some(), "a write was due, and failed");
+        // The next check keeps that ending: no toast, the same time, and the
+        // record to write again.
+        let kept = with_shown(&disk, Some(&ended), &Keychain::Missing);
+        let (again, _) = standing(&kept, &Keychain::Missing, "later");
+        assert_eq!(again, Standing::Gone { ended: Ended { announced: true, ..ended.clone() }, toast: false });
+        assert_ne!(kept, disk, "still to be written");
+        // A record that has its own ending, says signed out, or an entry
+        // that is there: as it is.
+        let out = SignInRecord::signed_out();
+        assert_eq!(with_shown(&out, Some(&ended), &Keychain::Missing), out);
+        assert_eq!(with_shown(&disk, Some(&ended), &present()), disk);
+        assert_eq!(with_shown(&disk, None, &Keychain::Missing), disk);
     }
 
     #[test]
