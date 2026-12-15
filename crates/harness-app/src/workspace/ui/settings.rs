@@ -665,6 +665,9 @@ impl HarnessWorkspace {
                 .into_iter()
                 .chain(sign_out_too.then_some(("Sign out", "linear-sign-out", true)));
             for (action, id, signs_out) in buttons {
+                // The extra Sign out goes once it works (it only shows while
+                // a lost sign-in is shown): the keyboard moves first.
+                let goes = id == "linear-sign-out";
                 // A real focus target, reached by Tab like Settings' other
                 // controls, in the plain bordered button style.
                 row = row.child(
@@ -681,9 +684,12 @@ impl HarnessWorkspace {
                         .cursor_pointer()
                         .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
                         .child(action)
-                        .on_click(cx.listener(move |ws, _, _, cx| {
+                        .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
                             if signs_out {
+                                if goes {
+                                    ws.focus_section_tab(SettingsSection::Factory, window, cx);
+                                }
                                 ws.linear_sign_out(cx);
                             } else {
                                 ws.linear_sign_in(cx);
