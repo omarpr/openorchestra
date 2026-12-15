@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.13.1 - 2026-12-15
+
 ### Changed
 
 - The editor and terminal are built on Zed v1.32.0 (from v1.31.0), and the other dependencies of the app and the phone client are updated to their latest compatible releases. The updates retire two quick-xml security exceptions, since the affected copies are gone.
