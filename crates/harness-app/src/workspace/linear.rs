@@ -1374,15 +1374,14 @@ impl super::HarnessWorkspace {
         let kept = linear_auth::with_unwritten(&disk, self.linear.unwritten.as_ref(), stamp, &keychain);
         let record = linear_auth::with_unrecorded(&kept, &self.linear.refusals, saved);
         let (standing, write) = linear_auth::standing(&record, &keychain, &linear_auth::now_rfc3339());
-        self.linear.unwritten = None;
-        // A Gone ending whose write failed is kept for the next check.
-        if let Some(record) = write.or_else(|| (kept != disk).then(|| record.clone()))
-            && linear_auth::write_record(&path, &record).is_err()
-            && matches!(standing, linear_auth::Standing::Gone { .. })
-            && let Some(ended) = record.ended.clone()
-        {
-            self.linear.unwritten = Some(linear_auth::Unwritten { ended, stamp: linear_auth::record_stamp(&path) });
-        }
+        // A Gone ending whose write failed is kept for the next check (and
+        // one kept before, across a check that couldn't read the Keychain).
+        let failed = write
+            .or_else(|| (kept != disk).then(|| record.clone()))
+            .filter(|record| linear_auth::write_record(&path, record).is_err())
+            .and_then(|record| record.ended)
+            .map(|ended| linear_auth::Unwritten { ended, stamp: linear_auth::record_stamp(&path) });
+        self.linear.unwritten = linear_auth::keep_unwritten(self.linear.unwritten.take(), &standing, failed);
         let (toast, search) = self.linear.apply_standing(standing);
         if let Some(toast) = toast {
             self.raise_linear_toast(toast);

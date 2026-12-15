@@ -1496,6 +1496,18 @@ pub(crate) fn with_unwritten(
     }
 }
 
+/// What a standing check keeps for the next one: the Gone ending it
+/// showed but couldn't write (`failed`), or, when the Keychain couldn't be
+/// read (that check learned nothing), the one kept `before`. Nothing once
+/// the sign-in is found signed in, signed out or its ending written.
+pub(crate) fn keep_unwritten(before: Option<Unwritten>, standing: &Standing, failed: Option<Unwritten>) -> Option<Unwritten> {
+    match standing {
+        Standing::Unreadable(_) => before,
+        Standing::Gone { .. } => failed,
+        Standing::SignedIn | Standing::SignedOut => None,
+    }
+}
+
 /// The saved sign-in as a connection may use it: a session whose ending
 /// `record` keeps (Linear refused it, and the Keychain didn't let it go) is
 /// none, so no call or renewal sends it again.
@@ -2747,6 +2759,17 @@ mod tests {
         let (again, _) = standing(&kept, &Keychain::Missing, "later");
         assert_eq!(again, Standing::Gone { ended: unwritten.ended.clone(), toast: false });
         assert_eq!(kept, written, "still to be written");
+        // A check that can't read the Keychain in between keeps it, so the
+        // entry missing again is still that loss: no toast, the same time.
+        let (between, _) = standing(&disk, &Keychain::Unreadable("locked".into()), "later");
+        let carried = keep_unwritten(Some(unwritten.clone()), &between, None);
+        assert_eq!(carried.as_ref(), Some(&unwritten));
+        let kept = with_unwritten(&disk, carried.as_ref(), record_stamp(&path), &Keychain::Missing);
+        assert_eq!(standing(&kept, &Keychain::Missing, "latest").0, again);
+        // Found signed in (or out), or its ending written: dropped.
+        assert_eq!(keep_unwritten(Some(unwritten.clone()), &Standing::SignedIn, None), None);
+        assert_eq!(keep_unwritten(Some(unwritten.clone()), &Standing::SignedOut, None), None);
+        assert_eq!(keep_unwritten(Some(unwritten.clone()), &again, None), None);
         // Another sign-in since rewrote the record (same content, another
         // file), then its entry went too: its own loss, announced and dated
         // anew.
