@@ -55,7 +55,7 @@
       "acceptedAnswer": { "@type": "Answer", "text": "No. Open Orchestrator is a separate, unrelated Python CLI. openOrchestra is a native desktop app built in Rust." } },
     { "@type": "Question", "name": "Does openOrchestra run on Windows or Linux?",
       "acceptedAnswer": { "@type": "Answer", "text": "macOS 12 or later is fully supported. Windows 10/11 is in beta and is built from source for now. Linux isn't supported yet." } },
-    { "@type": "Question", "name": "How is openOrchestra different from Conductor or Claude Squad?",
+    { "@type": "Question", "name": "How is openOrchestra different from Orca or Paradev?",
       "acceptedAnswer": { "@type": "Answer", "text": "All three run coding agents in parallel worktrees. openOrchestra adds a software factory that takes a request through spec, build, agent review and a check in your running app to a draft pull request, plus an embedded Zed editor with language servers for reviewing the work. It is open source and collects no telemetry." } }
   ]
 }
@@ -339,24 +339,25 @@
 
   <section id="compare" class="wrap">
     <div class="eyebrow">Compare</div>
-    <h2>openOrchestra vs Conductor and Claude Squad</h2>
+    <h2>openOrchestra vs Orca and Paradev</h2>
     <p class="sub">Many tools run coding agents in parallel worktrees. openOrchestra also takes work from a request to a verified pull request, and gives you a real editor to review it in.</p>
     <div class="tablewrap">
       <table>
-        <thead><tr><th></th><th class="us">openOrchestra</th><th>Conductor</th><th>Claude Squad</th></tr></thead>
+        <thead><tr><th></th><th class="us">openOrchestra</th><th>Orca</th><th>Paradev</th></tr></thead>
         <tbody>
-          <tr><th>Form</th><td class="us">Native desktop app (Rust + GPUI)</td><td>Mac app</td><td>Terminal UI (Go)</td></tr>
-          <tr><th>Request → spec → build → agent review → in-app check → draft PR</th><td class="us"><strong>Yes</strong>, the software factory</td><td>Not documented (Routines run a saved prompt from a webhook)</td><td>No</td></tr>
-          <tr><th>Editing in the app</th><td class="us"><strong>Embedded Zed</strong>, with language servers and project search</td><td>Diff viewer; open the workspace in your IDE</td><td>Diff tab</td></tr>
-          <tr><th>Agents keep running after you quit</th><td class="us">Yes (tmux; a bundled session host on Windows)</td><td>Not documented</td><td>Yes, through tmux</td></tr>
-          <tr><th>One task across several repos, with a coordinator agent</th><td class="us">Yes; agents ask each other with the <code>oo</code> command</td><td>Not documented</td><td>Not documented</td></tr>
-          <tr><th>Telemetry</th><td class="us"><strong>None</strong></td><td>Usage analytics and crash logs</td><td>Not documented</td></tr>
-          <tr><th>License</th><td class="us">GPL-3.0-or-later</td><td>Proprietary</td><td>AGPL-3.0</td></tr>
-          <tr><th>Platforms</th><td class="us">macOS, Windows (beta)</td><td>macOS</td><td>Not stated; needs tmux</td></tr>
+          <tr><th>Form</th><td class="us">Native desktop app (Rust + GPUI)</td><td>Electron app, plus a CLI</td><td>Electron app, plus a CLI</td></tr>
+          <tr><th>Request → spec → build → agent review → in-app check → draft PR</th><td class="us"><strong>Yes</strong>, the software factory</td><td>Bots take a job from Slack, Linear, GitHub or a schedule and return a pull request; no spec, review or check stages documented</td><td>Automations (Pro plan) start an agent on a schedule or event; no spec, review or check stages documented</td></tr>
+          <tr><th>Editing in the app</th><td class="us"><strong>Embedded Zed</strong>, with language servers and project search</td><td>Monaco; their docs say to run type-checkers and linters in a terminal</td><td>Built-in file editor; <code>⌘O</code> opens the workspace in your IDE</td></tr>
+          <tr><th>Agents keep running after you quit</th><td class="us">Yes (tmux; a bundled session host on Windows)</td><td>Bots survive a restart on macOS and Linux; agents keep running on SSH hosts and remote servers</td><td>Yes, through a background daemon</td></tr>
+          <tr><th>One task across several repos, with a coordinator agent</th><td class="us">Yes; agents ask each other with the <code>oo</code> command</td><td>A coordinator starts worker agents, including in other projects (experimental)</td><td>A coordinator skill for Claude Code or Codex; across repos not documented</td></tr>
+          <tr><th>Phone</th><td class="us">Web app on your home network, no account</td><td>iOS and Android app</td><td>iOS and Android app (Pro plan)</td></tr>
+          <tr><th>Telemetry</th><td class="us"><strong>None</strong></td><td>Anonymous usage data, opt-out</td><td>Not documented</td></tr>
+          <tr><th>License</th><td class="us">GPL-3.0-or-later</td><td>MIT</td><td>MIT</td></tr>
+          <tr><th>Platforms</th><td class="us">macOS, Windows (beta)</td><td>macOS, Windows, Linux</td><td>macOS; Linux experimental</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">Checked against each project's own docs and README on 30 November 2026. "Not documented" means we couldn't find it in their docs, not that it's missing. Claude Squad is a good fit if you'd rather stay in the terminal, and Conductor offers cloud workspaces for teams, which openOrchestra doesn't.</p>
+    <p class="note">Checked against each project's own docs and README on 17 December 2026. "Not documented" means we couldn't find it in their docs, not that it's missing. Orca and Paradev support more agent CLIs (30+ and 20+) and can run agents on SSH hosts or cloud machines, which openOrchestra doesn't. Paradev also offers cloud workspaces on its paid plans.</p>
   </section>
 
   <section id="faq" class="wrap">
