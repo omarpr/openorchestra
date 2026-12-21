@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Security
+
+- The app's WebAssembly runtime (wasmtime, which runs editor language grammars) is updated from 48.0.11 to 48.0.12 for RUSTSEC-2026-0691, -0692 and -0693, where a grammar could crash the app or corrupt its memory.
+
 ## 1.13.1 - 2026-12-15
 
 ### Changed
