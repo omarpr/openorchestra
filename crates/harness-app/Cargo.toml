@@ -21,7 +21,7 @@
 
 [package]
 name = "harness-app"
-version = "1.13.1"
+version = "1.13.2"
 edition = "2024"
 publish = false
 # `src/bin/oo-session.rs` (Windows' tmux stand-in) and `src/bin/oo.rs` (the
