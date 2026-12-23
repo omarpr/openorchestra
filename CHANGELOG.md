@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.13.3 - 2026-12-23
+
 ### Fixed
 
 - Linear works again. Linear replaced the tools of its MCP server, so the ticket picker, picking a ticket and the factory's comments all failed. The app now uses the new tools. The factory label must match Linear's name for it exactly, upper and lower case included.
