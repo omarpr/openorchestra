@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Security
+
+- The phone client's test tools (jsdom) are updated from 26.1.0 to 31.3.0, which moves their HTML parser (parse5) from 7.3.0 to 8.1.1 for GHSA-wp8c-jm64-5g84. The affected parser only ran in tests and was never part of the app or the phone client.
+
 ## 1.13.3 - 2026-12-23
 
 ### Fixed
