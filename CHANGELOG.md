@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Fixed
+
+- On Windows, an agent status file that is part of the checkout is no longer read for a moment when it's replaced at the same time. The app ignores those files, but could briefly show the old status.
+
 ### Security
 
 - The phone client's test tools (jsdom) are updated from 26.1.0 to 31.3.0, which moves their HTML parser (parse5) from 7.3.0 to 8.1.1 for GHSA-wp8c-jm64-5g84. The affected parser only ran in tests and was never part of the app or the phone client.

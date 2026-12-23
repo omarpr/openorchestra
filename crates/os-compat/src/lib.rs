@@ -198,6 +198,99 @@ pub mod fs {
         Ok(file)
     }
 
+    /// What tells one file or folder apart from every other, whatever name
+    /// it is reached by: its volume and its number there. A file put in
+    /// another's place under the same name has another one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct FileId {
+        volume: u64,
+        number: u64,
+    }
+
+    impl FileId {
+        /// The identity of an open file, whatever is at its path by now.
+        pub fn of(file: &std::fs::File) -> std::io::Result<FileId> {
+            #[cfg(unix)]
+            {
+                Ok(Self::from_metadata(&file.metadata()?))
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                };
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                // SAFETY: the handle is open for as long as `file` is
+                // borrowed, and `info` is a valid place for the answer.
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(FileId {
+                    volume: info.dwVolumeSerialNumber.into(),
+                    number: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+                })
+            }
+        }
+
+        /// The identity of the file or folder at `path`. A link there is not
+        /// followed: it has its own.
+        pub fn at(path: &std::path::Path) -> std::io::Result<FileId> {
+            #[cfg(unix)]
+            {
+                Ok(Self::from_metadata(&std::fs::symlink_metadata(path)?))
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                };
+                // No access asked for, so a file another program holds can
+                // be identified too. The first flag lets a folder be opened.
+                let file = std::fs::OpenOptions::new()
+                    .access_mode(0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)?;
+                Self::of(&file)
+            }
+        }
+
+        #[cfg(unix)]
+        fn from_metadata(meta: &std::fs::Metadata) -> FileId {
+            use std::os::unix::fs::MetadataExt;
+            FileId {
+                volume: meta.dev(),
+                number: meta.ino(),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_file_id_follows_the_file_not_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"old").unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let old = FileId::of(&opened).unwrap();
+        assert_eq!(FileId::at(&path).unwrap(), old);
+        let link = dir.path().join("another-name");
+        std::fs::hard_link(&path, &link).unwrap();
+        assert_eq!(FileId::at(&link).unwrap(), old);
+
+        let new = dir.path().join("b");
+        std::fs::write(&new, b"new").unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert_ne!(FileId::at(&path).unwrap(), old, "another file is there");
+        assert_eq!(FileId::of(&opened).unwrap(), old);
+
+        let folder = FileId::at(dir.path()).unwrap();
+        assert_eq!(FileId::at(&dir.path().join(".")).unwrap(), folder);
+        assert_ne!(folder, old);
+        assert!(FileId::at(&dir.path().join("missing")).is_err());
+    }
+
     /// Let only this user (and SYSTEM) read or write the *file* at `path`:
     /// on Windows, what mode 0600 does on Unix, where this is a no-op (the
     /// mode does it). A Windows file otherwise inherits its folder's access,

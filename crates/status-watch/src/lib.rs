@@ -42,6 +42,7 @@ use std::time::SystemTime;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use os_compat::fs::FileId;
 use serde::Deserialize;
 
 /// Agent lifecycle state as surfaced in the sidebar pill.
@@ -592,7 +593,7 @@ fn tracked_state(file: &File, path: &Path, tracked: &TrackedFiles) -> Option<boo
         TrackedFiles::Files(paths) if paths.is_empty() => return Some(false),
         TrackedFiles::Files(paths) => paths,
     };
-    let Some(id) = open_id(file, path) else {
+    let Ok(id) = FileId::of(file) else {
         return Some(true);
     };
     if tracked.iter().any(|p| path_id(p).as_ref() == Some(&id)) {
@@ -603,35 +604,9 @@ fn tracked_state(file: &File, path: &Path, tracked: &TrackedFiles) -> Option<boo
     (path_id(path).as_ref() == Some(&id)).then_some(false)
 }
 
-/// What tells one file or folder apart from every other, whatever name it
-/// is reached by.
-#[cfg(unix)]
-type FileId = (u64, u64);
-#[cfg(not(unix))]
-type FileId = PathBuf;
-
-/// The identity of what is at `path` (a link there is not followed on unix).
-#[cfg(unix)]
+/// The identity of what is at `path` (a link there is not followed).
 fn path_id(path: &Path) -> Option<FileId> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-#[cfg(not(unix))]
-fn path_id(path: &Path) -> Option<FileId> {
-    path.canonicalize().ok()
-}
-
-/// The identity of `file`, opened at `path`.
-#[cfg(unix)]
-fn open_id(file: &File, _path: &Path) -> Option<FileId> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-#[cfg(not(unix))]
-fn open_id(_file: &File, path: &Path) -> Option<FileId> {
-    path_id(path)
+    FileId::at(path).ok()
 }
 
 /// Where git keeps `root`'s index, its folder resolved the way
@@ -945,6 +920,23 @@ mod tests {
 
         std::fs::write(&head, saved).unwrap();
         assert!(matches!(entry.read_status(&path), ReadOutcome::Parsed(_)));
+    }
+
+    #[test]
+    fn a_file_replaced_after_it_was_opened_is_not_told_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        std::fs::write(&path, r#"{"state":"running"}"#).unwrap();
+        let opened = File::open(&path).unwrap();
+        // The tracked name is gone while it is compared, as on Windows for
+        // a moment while a rename puts another file there.
+        let tracked = TrackedFiles::Files(vec![dir.path().join("gone.json")]);
+        assert_eq!(tracked_state(&opened, &path, &tracked), Some(false));
+
+        let new = dir.path().join("new.json");
+        std::fs::write(&new, r#"{"state":"waiting"}"#).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert_eq!(tracked_state(&opened, &path, &tracked), None);
     }
 
     #[test]
