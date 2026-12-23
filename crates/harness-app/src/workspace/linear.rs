@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use context_server::oauth::{self, OAuthSession};
 use context_server::transport::HttpTransport;
-use context_server::types::{requests, CallToolParams};
+use context_server::types::{requests, CallToolParams, ListToolsResponse};
 use context_server::{ContextServer, ContextServerId};
 use futures::future::{BoxFuture, FutureExt as _, LocalBoxFuture, Shared};
 use futures::StreamExt as _;
@@ -48,8 +48,42 @@ pub(crate) async fn before<T>(
 /// How many tickets the picker lists at most.
 const LIST_LIMIT: u32 = 50;
 
-/// How many labels the picker reads colors for (Linear's most per call).
-const LABEL_LIMIT: u32 = 250;
+/// The most pages of Linear's tool list that are read.
+const TOOL_PAGES: usize = 20;
+
+/// `tools/list` with the page to read, which Zed's own request can't say.
+struct ListToolsPage;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ListToolsPageParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
+
+impl context_server::types::Request for ListToolsPage {
+    type Params = ListToolsPageParams;
+    type Response = ListToolsResponse;
+    const METHOD: &'static str = "tools/list";
+}
+
+/// The names of every tool, reading `page` after page until one names no
+/// next (at most [`TOOL_PAGES`]).
+async fn all_tools<E, F>(mut page: impl FnMut(Option<String>) -> F) -> Result<Vec<String>, E>
+where
+    F: std::future::Future<Output = Result<ListToolsResponse, E>>,
+{
+    let mut tools = Vec::new();
+    let mut cursor = None;
+    for _ in 0..TOOL_PAGES {
+        let listed = page(cursor).await?;
+        tools.extend(listed.tools.into_iter().map(|t| t.name));
+        cursor = listed.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(tools)
+}
 
 /// Linear ended the sign-in (or it is gone): why, which sign-in
 /// ([`SignInEpoch`]) the call was made under, the saved session Linear
@@ -152,41 +186,49 @@ impl LinearConn {
         Ok(result)
     }
 
-    /// Open tickets with `label`, or matching `query`, newest first as
-    /// Linear lists them.
-    pub(crate) async fn tickets(&self, label: Option<&str>, query: Option<&str>) -> Result<Vec<Ticket>, LinearError> {
-        let r = self.call(Tool::ListIssues, linear::list_issues_args(label, query, LIST_LIMIT)).await?;
-        Ok(linear::parse_tickets(r.structured.as_ref(), &r.text))
+    /// The tickets `tool` lists for `args`.
+    async fn list(&self, tool: Tool, args: Value) -> Result<Vec<Ticket>, LinearError> {
+        let r = self.call(tool, args).await?;
+        linear::parse_tickets(r.structured.as_ref(), &r.text)
+            .ok_or_else(|| LinearError::Call("Linear's answer wasn't a list of tickets.".to_string()))
     }
 
-    /// Team `team`'s tickets (its key, name or id), as Linear lists them.
+    /// The tickets with `label`, whatever their state, last changed first.
+    pub(crate) async fn label_tickets(&self, label: &str) -> Result<Vec<Ticket>, LinearError> {
+        self.list(Tool::ListIssues, linear::label_issues_args(label, LIST_LIMIT)).await
+    }
+
+    /// The tickets matching the text `query`, best match first.
+    pub(crate) async fn find_tickets(&self, query: &str) -> Result<Vec<Ticket>, LinearError> {
+        self.list(Tool::SearchEntities, linear::search_args(query)).await
+    }
+
+    /// Team `team`'s tickets (its key or name), last changed first; none
+    /// when there is no such team.
     pub(crate) async fn team_tickets(&self, team: &str) -> Result<Vec<Ticket>, LinearError> {
-        let r = self.call(Tool::ListIssues, linear::team_issues_args(team, LIST_LIMIT)).await?;
-        Ok(linear::parse_tickets(r.structured.as_ref(), &r.text))
-    }
-
-    /// The workspace's label colors (`0xRRGGBB` by name), for the picker.
-    pub(crate) async fn label_colors(&self) -> Result<Vec<(String, u32)>, LinearError> {
-        let r = self.call(Tool::ListIssueLabels, linear::list_labels_args(LABEL_LIMIT)).await?;
-        Ok(linear::parse_label_colors(r.structured.as_ref(), &r.text))
+        let r = self.call(Tool::ListTeams, linear::teams_args(team)).await?;
+        let Some(id) = linear::parse_team_id(r.structured.as_ref(), &r.text, team) else {
+            return Ok(Vec::new());
+        };
+        self.list(Tool::ListIssues, linear::team_issues_args(&id, LIST_LIMIT)).await
     }
 
     /// The ticket `identifier` in full; `None` when Linear answered with no
     /// ticket.
     pub(crate) async fn ticket(&self, identifier: &str) -> Result<Option<Ticket>, LinearError> {
-        let r = self.call(Tool::GetIssue, linear::get_issue_args(identifier)).await?;
+        let r = self.call(Tool::RetrieveEntities, linear::ticket_args(identifier)).await?;
         Ok(linear::parse_ticket(r.structured.as_ref(), &r.text))
     }
 
     /// The tickets blocking ticket `identifier`, whatever their state.
     pub(crate) async fn relations(&self, identifier: &str) -> Result<Vec<linear::Linked>, LinearError> {
-        let r = self.call(Tool::GetIssue, linear::relations_args(identifier)).await?;
+        let r = self.call(Tool::RetrieveEntities, linear::relations_args(identifier)).await?;
         Ok(linear::parse_blocked_by(r.structured.as_ref(), &r.text))
     }
 
     /// User `user_id`'s photo URL, when Linear has one on its own hosts.
     pub(crate) async fn avatar_url(&self, user_id: &str) -> Result<Option<String>, LinearError> {
-        let r = self.call(Tool::GetUser, linear::get_user_args(user_id)).await?;
+        let r = self.call(Tool::RetrieveEntities, linear::avatar_args(user_id)).await?;
         Ok(linear::parse_avatar_url(r.structured.as_ref(), &r.text))
     }
 
@@ -195,7 +237,7 @@ impl LinearConn {
     pub(crate) async fn open_blockers(&self, blocked_by: &[linear::Linked]) -> Result<Vec<linear::Linked>, LinearError> {
         let mut open = Vec::new();
         for blocker in blocked_by {
-            let still = match self.call(Tool::GetIssue, linear::blocker_args(&blocker.identifier)).await {
+            let still = match self.call(Tool::RetrieveEntities, linear::blocker_args(&blocker.identifier)).await {
                 Ok(r) => linear::parse_ticket(r.structured.as_ref(), &r.text)
                     .is_none_or(|b| !linear::is_closed(b.state_type.as_deref())),
                 Err(LinearError::Call(_)) => true,
@@ -210,7 +252,7 @@ impl LinearConn {
 
     /// Post `body` as a comment on the ticket with Linear id `issue_id`.
     pub(crate) async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearError> {
-        self.call(Tool::SaveComment, linear::save_comment_args(issue_id, body)).await.map(|_| ())
+        self.call(Tool::PostComment, linear::comment_args(issue_id, body)).await.map(|_| ())
     }
 }
 
@@ -605,13 +647,18 @@ pub(crate) async fn connect(
     let Some(client) = server.client() else {
         return (Some(tokens), Err(LinearError::Call("The connection to Linear closed. Try again.".to_string())));
     };
-    let mark = tokens.mark();
-    let listed = client.request::<requests::ListTools>(()).await.map_err(|e| {
-        sign_in_failure(&server, &tokens, mark)
-            .unwrap_or_else(|| LinearError::Call(format!("Couldn't list Linear's tools ({e:#}). Try again.")))
-    });
-    let result = listed.map(|listed| {
-        let tools = listed.tools.into_iter().map(|t| t.name).collect();
+    let listed = all_tools(|cursor| {
+        let mark = tokens.mark();
+        let (client, server, tokens) = (&client, &server, &tokens);
+        async move {
+            client.request::<ListToolsPage>(ListToolsPageParams { cursor }).await.map_err(|e| {
+                sign_in_failure(server, tokens, mark)
+                    .unwrap_or_else(|| LinearError::Call(format!("Couldn't list Linear's tools ({e:#}). Try again.")))
+            })
+        }
+    })
+    .await;
+    let result = listed.map(|tools| {
         let mcp = Arc::new(McpCaller { server, tokens: tokens.clone(), deliveries });
         LinearConn::new(Arc::new(Guarded { inner: mcp, tokens: tokens.clone() }), tools)
     });
@@ -808,8 +855,8 @@ pub(crate) struct LinearState {
     pub(crate) note: Option<String>,
     /// `note` only says the search found nothing: GitHub's rows make it moot.
     pub(crate) none_found: bool,
-    /// Label colors (`0xRRGGBB` by name), read with the first search of a
-    /// sign-in; a label missing here is drawn without its color.
+    /// Label colors (`0xRRGGBB` by name), as the tickets found so far gave
+    /// them; a label missing here is drawn without its color.
     pub(crate) label_colors: std::collections::HashMap<String, u32>,
     /// Open blockers by ticket identifier, filled in after each search
     /// ([`HarnessWorkspace::linear_enrich`]); a ticket missing here is not
@@ -1100,7 +1147,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// search (which also finds a bare number, `5`).
 async fn search(conn: &LinearConn, label: &str, query: &str) -> Result<Vec<Ticket>, LinearError> {
     if query.is_empty() {
-        return conn.tickets(Some(label), None).await;
+        return conn.label_tickets(label).await;
     }
     let mut found = Vec::new();
     if let Some(identifier) = linear::as_identifier(query) {
@@ -1116,30 +1163,10 @@ async fn search(conn: &LinearConn, label: &str, query: &str) -> Result<Vec<Ticke
     } else if let Some(team) = linear::team_key(query) {
         found.extend(conn.team_tickets(team).await?);
     }
-    found.extend(conn.tickets(None, Some(query)).await?);
+    found.extend(conn.find_tickets(query).await?);
     let mut seen = std::collections::HashSet::new();
     found.retain(|t| seen.insert(t.identifier.clone()));
     Ok(found)
-}
-
-/// [`search`], then the label colors when `need_colors`. Colors are a
-/// nicety: without them labels are still listed. But a sign-in Linear
-/// ended while reading them is said, as for any call.
-async fn search_with_colors(
-    conn: &LinearConn,
-    label: &str,
-    query: &str,
-    need_colors: bool,
-) -> (Result<Vec<Ticket>, LinearError>, Vec<(String, u32)>) {
-    let found = search(conn, label, query).await;
-    if found.is_err() || !need_colors {
-        return (found, Vec::new());
-    }
-    match conn.label_colors().await {
-        Ok(colors) => (found, colors),
-        Err(e @ LinearError::SignedOut(_)) => (Err(e), Vec::new()),
-        Err(_) => (found, Vec::new()),
-    }
 }
 
 /// What New Task's Ticket section draws below the Linear sign-in warning.
@@ -1526,7 +1553,6 @@ impl super::HarnessWorkspace {
         }
         self.linear.loading = true;
         self.linear.note = None;
-        let need_colors = self.linear.label_colors.is_empty();
         cx.notify();
         cx.spawn(async move |ws, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
@@ -1536,9 +1562,9 @@ impl super::HarnessWorkspace {
             let Some(conn) = conn else {
                 return;
             };
-            let (found, colors) = match conn.await {
-                Ok(conn) => search_with_colors(&conn, &label, &query, need_colors).await,
-                Err(e) => (Err(e), Vec::new()),
+            let found = match conn.await {
+                Ok(conn) => search(&conn, &label, &query).await,
+                Err(e) => Err(e),
             };
             ws.update(cx, |ws, cx| {
                 if ws.linear.seq != seq {
@@ -1551,9 +1577,9 @@ impl super::HarnessWorkspace {
                     return;
                 }
                 ws.linear.loading = false;
-                ws.linear.label_colors.extend(colors);
                 match found {
                     Ok(found) => {
+                        ws.linear.label_colors.extend(found.iter().flat_map(|t| t.label_colors.iter().cloned()));
                         let tickets = picker_results(&query, found);
                         ws.linear.none_found = tickets.is_empty();
                         ws.linear.note = if tickets.is_empty() {
@@ -2309,7 +2335,7 @@ mod tests {
         (LinearConn::new(caller.clone(), tools), caller)
     }
 
-    const ALL: [&str; 3] = ["get_issue", "list_issues", "save_comment"];
+    const ALL: [&str; 5] = ["ListIssues", "ListTeams", "SearchEntities", "RetrieveEntities", "PostComment"];
 
     #[test]
     fn tools_are_called_with_the_builders_args() {
@@ -2317,16 +2343,16 @@ mod tests {
             {"id": "u1", "identifier": "ENG-1", "title": "One"},
             {"id": "u2", "identifier": "ENG-2", "title": "Two"}
         ]});
-        let one = json!({"id": "u1", "identifier": "ENG-1", "title": "One", "description": "d"});
+        let one = json!({"entities": [{"id": "u1", "identifier": "ENG-1", "title": "One", "description": "d"}]});
         let (conn, caller) = conn(
             vec![
-                ("list_issues", text(list)),
-                ("get_issue", text(one)),
-                ("save_comment", text(json!({"success": true}))),
+                ("ListIssues", text(list)),
+                ("RetrieveEntities", text(one)),
+                ("PostComment", text(json!({"success": true}))),
             ],
             &ALL,
         );
-        let tickets = futures::executor::block_on(conn.tickets(Some("factory"), None)).unwrap();
+        let tickets = futures::executor::block_on(conn.label_tickets("factory")).unwrap();
         assert_eq!(tickets.iter().map(|t| t.identifier.as_str()).collect::<Vec<_>>(), ["ENG-1", "ENG-2"]);
         let ticket = futures::executor::block_on(conn.ticket("ENG-1")).unwrap().expect("a ticket");
         assert_eq!(ticket.description, "d");
@@ -2335,82 +2361,121 @@ mod tests {
         assert_eq!(
             calls,
             [
-                ("list_issues".to_string(), json!({"label": "factory", "limit": 50})),
-                ("get_issue".to_string(), json!({"id": "ENG-1", "includeRelations": true})),
-                ("save_comment".to_string(), json!({"issueId": "u1", "body": "hi"})),
+                ("ListIssues".to_string(), linear::label_issues_args("factory", 50)),
+                ("RetrieveEntities".to_string(), linear::ticket_args("ENG-1")),
+                ("PostComment".to_string(), linear::comment_args("u1", "hi")),
             ]
         );
     }
 
     #[test]
     fn a_team_key_also_lists_the_teams_tickets() {
-        let list = json!({"issues": [{"id": "MIN-5", "uuid": "u5", "title": "Five"}], "hasNextPage": false});
-        let (c, caller) = conn(vec![("list_issues", text(list))], &ALL);
+        let row = |n: u32| json!({"id": format!("u{n}"), "identifier": format!("MIN-{n}"), "title": "t"});
+        let teams = || text(json!({"teams": [{"id": "t1", "name": "MinMaxing", "key": "MIN"}]}));
+        let (c, caller) = conn(
+            vec![
+                ("ListTeams", teams()),
+                ("ListIssues", text(json!({"issues": [row(5)]}))),
+                ("SearchEntities", text(json!({"results": [row(5)]}))),
+            ],
+            &ALL,
+        );
         let found = futures::executor::block_on(search(&c, "factory", "MIN")).unwrap();
         // Each ticket once, though both calls found it.
         assert_eq!(found.iter().map(|t| t.identifier.as_str()).collect::<Vec<_>>(), ["MIN-5"]);
-        let calls = caller.calls.lock().unwrap().clone();
         assert_eq!(
-            calls,
+            caller.calls.lock().unwrap().clone(),
             [
-                ("list_issues".to_string(), json!({"team": "MIN", "limit": 50})),
-                ("list_issues".to_string(), json!({"query": "MIN", "limit": 50})),
+                ("ListTeams".to_string(), linear::teams_args("MIN")),
+                ("ListIssues".to_string(), linear::team_issues_args("t1", 50)),
+                ("SearchEntities".to_string(), linear::search_args("MIN")),
             ]
         );
-        // A ticket number, however typed: the ticket, the team's tickets it
-        // starts (MIN-5 while typing MIN-51), and the text search.
+        // A ticket number, however typed: the ticket (none here), the team's
+        // tickets it starts (MIN-51 while typing MIN-5), and the text search.
         let (c, caller) = conn(
             vec![
-                ("get_issue", Ok(CallResult { structured: None, text: "Issue not found".into(), is_error: true })),
-                ("list_issues", text(json!({"issues": [
-                    {"id": "MIN-51", "uuid": "u51", "title": "Fifty-one"},
-                    {"id": "MIN-6", "uuid": "u6", "title": "Six"}
-                ]}))),
+                ("RetrieveEntities", text(json!({"entities": []}))),
+                ("ListTeams", teams()),
+                ("ListIssues", text(json!({"issues": [row(51), row(7)]}))),
+                ("SearchEntities", text(json!({"results": [row(51), row(6)]}))),
             ],
             &ALL,
         );
         let found = futures::executor::block_on(search(&c, "factory", "min 5")).unwrap();
         assert_eq!(found.iter().map(|t| t.identifier.as_str()).collect::<Vec<_>>(), ["MIN-51", "MIN-6"]);
-        let calls = caller.calls.lock().unwrap().clone();
         assert_eq!(
-            calls,
+            caller.calls.lock().unwrap().clone(),
             [
-                ("get_issue".to_string(), json!({"id": "MIN-5", "includeRelations": true})),
-                ("list_issues".to_string(), json!({"team": "MIN", "limit": 50})),
-                ("list_issues".to_string(), json!({"query": "min 5", "limit": 50})),
+                ("RetrieveEntities".to_string(), linear::ticket_args("MIN-5")),
+                ("ListTeams".to_string(), linear::teams_args("MIN")),
+                ("ListIssues".to_string(), linear::team_issues_args("t1", 50)),
+                ("SearchEntities".to_string(), linear::search_args("min 5")),
             ]
         );
+        // A word that is no team: its tickets aren't asked for.
+        let (c, caller) = conn(
+            vec![("ListTeams", text(json!({"teams": []}))), ("SearchEntities", text(json!({"results": [row(5)]})))],
+            &ALL,
+        );
+        assert_eq!(futures::executor::block_on(search(&c, "factory", "login")).unwrap().len(), 1);
+        assert_eq!(caller.calls.lock().unwrap().len(), 2);
         // Words with a space are only a text search.
-        let (c, caller) = conn(vec![("list_issues", text(json!({"issues": []})))], &ALL);
+        let (c, caller) = conn(vec![("SearchEntities", text(json!({"results": []})))], &ALL);
         futures::executor::block_on(search(&c, "factory", "fix login")).unwrap();
         assert_eq!(caller.calls.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn label_colors_are_read_by_name() {
-        let labels = json!({"labels": [{"name": "Bug", "color": "#EB5757"}], "hasNextPage": false});
-        let (c, caller) = conn(vec![("list_issue_labels", text(labels))], &["list_issue_labels"]);
-        let colors = futures::executor::block_on(c.label_colors()).unwrap();
-        assert_eq!(colors, [("Bug".to_string(), 0xEB5757)]);
-        assert_eq!(caller.calls.lock().unwrap()[0], ("list_issue_labels".to_string(), json!({"limit": 250})));
+    fn an_unknown_answer_is_an_error_not_no_tickets() {
+        let (c, _) = conn(vec![("ListIssues", text(json!({"tickets": []})))], &ALL);
+        let found = futures::executor::block_on(c.label_tickets("factory"));
+        assert_eq!(found, Err(LinearError::Call("Linear's answer wasn't a list of tickets.".into())));
+    }
+
+    #[test]
+    fn every_page_of_tools_is_read() {
+        let page = |names: &[&str], next: Option<&str>| -> ListToolsResponse {
+            let tools: Vec<Value> = names.iter().map(|n| json!({"name": n, "inputSchema": {}})).collect();
+            serde_json::from_value(json!({"tools": tools, "nextCursor": next})).unwrap()
+        };
+        let mut asked = Vec::new();
+        let tools = futures::executor::block_on(all_tools(|cursor| {
+            let listed = match cursor.as_deref() {
+                None => page(&["ListIssues"], Some("p2")),
+                Some(_) => page(&["PostComment"], None),
+            };
+            asked.push(cursor);
+            async move { Ok::<_, LinearError>(listed) }
+        }));
+        assert_eq!(tools.unwrap(), ["ListIssues", "PostComment"]);
+        assert_eq!(asked, [None, Some("p2".to_string())]);
+        // A server that never stops naming a next page doesn't hang it.
+        let endless = futures::executor::block_on(all_tools(|_| {
+            let listed = page(&["ListIssues"], Some("again"));
+            async move { Ok::<_, LinearError>(listed) }
+        }));
+        assert_eq!(endless.unwrap().len(), TOOL_PAGES);
+        // The first page is asked for without a cursor.
+        assert_eq!(serde_json::to_value(ListToolsPageParams { cursor: None }).unwrap(), json!({}));
     }
 
     #[test]
     fn only_open_blockers_block() {
         let mut t = picked("MIN-5");
         t.blocked_by = vec![linear::Linked { identifier: "MIN-6".into(), title: "Test 2".into() }];
-        let answer = |state: &str| text(json!({"id": "MIN-6", "title": "Test 2", "statusType": state}));
-        let (c, caller) = conn(vec![("get_issue", answer("completed"))], &ALL);
+        let answer = |state: &str| text(json!({"entities": [{"id": "u6", "identifier": "MIN-6", "title": "Test 2", "statusType": state}]}));
+        let (c, caller) = conn(vec![("RetrieveEntities", answer("completed"))], &ALL);
         assert!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap().is_empty());
         assert_eq!(
             caller.calls.lock().unwrap()[0],
-            ("get_issue".to_string(), json!({"id": "MIN-6", "fields": ["id", "title", "statusType"]}))
+            ("RetrieveEntities".to_string(), linear::blocker_args("MIN-6"))
         );
-        let (c, _) = conn(vec![("get_issue", answer("started"))], &ALL);
+        let (c, _) = conn(vec![("RetrieveEntities", answer("started"))], &ALL);
         assert_eq!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap(), t.blocked_by);
         // Linear won't say: it still blocks.
         let refused = Ok(CallResult { structured: None, text: "Could not find referenced Issue.".into(), is_error: true });
-        let (c, _) = conn(vec![("get_issue", refused)], &ALL);
+        let (c, _) = conn(vec![("RetrieveEntities", refused)], &ALL);
         assert_eq!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap(), t.blocked_by);
     }
 
@@ -2439,20 +2504,19 @@ mod tests {
 
     #[test]
     fn relations_and_avatars_are_looked_up() {
-        let relations = json!({"id": "MIN-5", "relations": {"blockedBy": [{"id": "MIN-6", "title": "Test 2"}]}});
-        let user = json!({"id": "user-1", "avatarUrl": "https://public.linear.app/a.png"});
-        let (c, caller) = conn(vec![("get_issue", text(relations)), ("get_user", text(user))], &["get_issue", "get_user"]);
+        let relations = json!({"entities": [{"id": "u5", "relations": [
+            {"relationType": "blockedBy", "issue": {"id": "u6", "identifier": "MIN-6", "title": "Test 2"}}
+        ]}]});
+        let (c, caller) = conn(vec![("RetrieveEntities", text(relations))], &ALL);
         let blocked = futures::executor::block_on(c.relations("MIN-5")).unwrap();
         assert_eq!(blocked, [linear::Linked { identifier: "MIN-6".into(), title: "Test 2".into() }]);
+        assert_eq!(caller.calls.lock().unwrap()[0], ("RetrieveEntities".to_string(), linear::relations_args("MIN-5")));
+
+        let user = json!({"entities": [{"id": "user-1", "avatarUrl": "https://public.linear.app/a.png"}]});
+        let (c, caller) = conn(vec![("RetrieveEntities", text(user))], &ALL);
         let url = futures::executor::block_on(c.avatar_url("user-1")).unwrap();
         assert_eq!(url.as_deref(), Some("https://public.linear.app/a.png"));
-        assert_eq!(
-            caller.calls.lock().unwrap().clone(),
-            [
-                ("get_issue".to_string(), json!({"id": "MIN-5", "fields": ["id", "relations"]})),
-                ("get_user".to_string(), json!({"query": "user-1"})),
-            ]
-        );
+        assert_eq!(caller.calls.lock().unwrap()[0], ("RetrieveEntities".to_string(), linear::avatar_args("user-1")));
     }
 
     #[test]
@@ -2468,7 +2532,7 @@ mod tests {
     #[test]
     fn a_tool_error_is_a_call_error() {
         let failed = Ok(CallResult { structured: None, text: "Issue not found".into(), is_error: true });
-        let (conn, _) = conn(vec![("get_issue", failed)], &ALL);
+        let (conn, _) = conn(vec![("RetrieveEntities", failed)], &ALL);
         match futures::executor::block_on(conn.ticket("ENG-404")) {
             Err(LinearError::Call(reason)) => assert!(reason.contains("Issue not found"), "{reason}"),
             other => panic!("{other:?}"),
@@ -2477,9 +2541,9 @@ mod tests {
 
     #[test]
     fn a_missing_tool_is_named() {
-        let (conn, caller) = conn(vec![], &["get_issue", "list_issues"]);
+        let (conn, caller) = conn(vec![], &["RetrieveEntities", "ListIssues"]);
         match futures::executor::block_on(conn.comment("u1", "hi")) {
-            Err(LinearError::MissingTool(name)) => assert_eq!(name, "save_comment"),
+            Err(LinearError::MissingTool(name)) => assert_eq!(name, "PostComment"),
             other => panic!("{other:?}"),
         }
         assert!(caller.calls.lock().unwrap().is_empty(), "nothing was called");
@@ -2500,8 +2564,8 @@ mod tests {
         assert_eq!(classify(None, Some(&refused), None), None);
         // And a call that comes back signed out says so.
         let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None, unsent: true };
-        let (conn, _) = conn(vec![("list_issues", Err(LinearError::SignedOut(out.clone())))], &ALL);
-        assert_eq!(futures::executor::block_on(conn.tickets(None, Some("x"))), Err(LinearError::SignedOut(out.clone())));
+        let (conn, _) = conn(vec![("SearchEntities", Err(LinearError::SignedOut(out.clone())))], &ALL);
+        assert_eq!(futures::executor::block_on(conn.find_tickets("x")), Err(LinearError::SignedOut(out.clone())));
         assert_eq!(
             LinearError::SignedOut(out).to_string(),
             "Signed out of Linear (Linear ended the sign-in (invalid_grant)). Sign in again in Settings → Factory."
@@ -2543,17 +2607,17 @@ mod tests {
             3,
             Arc::new(|_| futures::future::pending().boxed()),
         ));
-        let list = json!({"issues": []});
-        let fake = Arc::new(FakeCaller { answers: vec![("list_issues", text(list))], calls: Mutex::new(Vec::new()) });
+        let list = json!({"results": []});
+        let fake = Arc::new(FakeCaller { answers: vec![("SearchEntities", text(list))], calls: Mutex::new(Vec::new()) });
         let guarded = LinearConn::new(
             Arc::new(Guarded { inner: fake.clone(), tokens: tokens.clone() }),
             ALL.iter().map(|t| t.to_string()).collect(),
         );
-        assert!(futures::executor::block_on(guarded.tickets(None, Some("x"))).is_ok());
+        assert!(futures::executor::block_on(guarded.find_tickets("x")).is_ok());
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
         // The other instance signs out; the access token is still good.
         *store.0.lock().unwrap() = Ok(None);
-        let gone = futures::executor::block_on(guarded.tickets(None, Some("x")));
+        let gone = futures::executor::block_on(guarded.find_tickets("x"));
         let out = SignOut { reason: linear_auth::REMOVED_ELSEWHERE.into(), epoch: 3, rejected: None, unsent: true };
         assert_eq!(gone, Err(LinearError::SignedOut(out)));
         assert_eq!(fake.calls.lock().unwrap().len(), 1, "nothing sent");
@@ -2594,26 +2658,6 @@ mod tests {
         let three = ["A-1".to_string(), "A-2".into(), "A-3".into()];
         assert_eq!(lost_line(&three).as_deref(), Some("A-1, A-2 and A-3 didn't get their comments."));
         assert_eq!(lost_line(&[]), None);
-    }
-
-    #[test]
-    fn a_sign_out_while_reading_label_colors_is_said() {
-        let out = SignOut { reason: "Linear ended the sign-in (invalid_grant)".into(), epoch: 0, rejected: None, unsent: true };
-        let tools = ["list_issues", "list_issue_labels"];
-        let (c, _) = conn(
-            vec![("list_issues", text(json!({"issues": []}))), ("list_issue_labels", Err(LinearError::SignedOut(out.clone())))],
-            &tools,
-        );
-        let (found, colors) = futures::executor::block_on(search_with_colors(&c, "factory", "", true));
-        assert_eq!(found, Err(LinearError::SignedOut(out)));
-        assert!(colors.is_empty());
-        // Any other failure there leaves the tickets listed, uncolored.
-        let (c, _) = conn(
-            vec![("list_issues", text(json!({"issues": []}))), ("list_issue_labels", Err(LinearError::Call("busy".into())))],
-            &tools,
-        );
-        let (found, _) = futures::executor::block_on(search_with_colors(&c, "factory", "", true));
-        assert_eq!(found, Ok(Vec::new()));
     }
 
     #[test]
@@ -2753,7 +2797,7 @@ mod tests {
 
     #[test]
     fn a_factory_comment_during_sign_out_never_reaches_linear() {
-        let linear_server = Arc::new(FakeCaller { answers: vec![("save_comment", text(json!({})))], calls: Mutex::new(Vec::new()) });
+        let linear_server = Arc::new(FakeCaller { answers: vec![("PostComment", text(json!({})))], calls: Mutex::new(Vec::new()) });
         let opened = std::cell::Cell::new(0);
         let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
         // Sign out: the Keychain entry is still there while its removal waits
@@ -2785,7 +2829,7 @@ mod tests {
 
     #[test]
     fn a_factory_comment_during_a_blocked_cleanup_never_reaches_linear() {
-        let linear_server = Arc::new(FakeCaller { answers: vec![("save_comment", text(json!({})))], calls: Mutex::new(Vec::new()) });
+        let linear_server = Arc::new(FakeCaller { answers: vec![("PostComment", text(json!({})))], calls: Mutex::new(Vec::new()) });
         let opened = std::cell::Cell::new(0);
         let mut linear = LinearState { signed_in: Some(true), ..Default::default() };
         // A call found Linear refused the sign-in: its cleanup waits for the
@@ -2932,6 +2976,7 @@ mod tests {
             description: String::new(),
             url: String::new(),
             labels: vec![],
+            label_colors: vec![],
             state: None,
             state_type: None,
             blocked_by: vec![],

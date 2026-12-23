@@ -3,7 +3,7 @@
 //! and the text it writes (the brief line, the ticket file, comments).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// Linear's official MCP server (Streamable HTTP).
 pub const SERVER: &str = "https://mcp.linear.app/mcp";
@@ -26,6 +26,10 @@ pub struct Ticket {
     pub description: String,
     pub url: String,
     pub labels: Vec<String>,
+    /// The labels' colors, as `0xRRGGBB` by label name, for the picker. Not
+    /// kept with the ticket.
+    #[serde(skip)]
+    pub label_colors: Vec<(String, u32)>,
     pub state: Option<String>,
     /// The state's kind: `backlog`, `unstarted`, `started`, `completed`,
     /// `canceled` or `triage`.
@@ -69,70 +73,121 @@ pub fn is_identifier(text: &str) -> bool {
 /// The Linear MCP tools the app calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
-    GetIssue,
     ListIssues,
-    SaveComment,
-    ListIssueLabels,
-    GetUser,
+    ListTeams,
+    SearchEntities,
+    RetrieveEntities,
+    PostComment,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [Tool::GetIssue, Tool::ListIssues, Tool::SaveComment, Tool::ListIssueLabels, Tool::GetUser];
-
     pub fn name(&self) -> &'static str {
         match self {
-            Tool::GetIssue => "get_issue",
-            Tool::ListIssues => "list_issues",
-            Tool::SaveComment => "save_comment",
-            Tool::ListIssueLabels => "list_issue_labels",
-            Tool::GetUser => "get_user",
+            Tool::ListIssues => "ListIssues",
+            Tool::ListTeams => "ListTeams",
+            Tool::SearchEntities => "SearchEntities",
+            Tool::RetrieveEntities => "RetrieveEntities",
+            Tool::PostComment => "PostComment",
         }
     }
 }
 
-/// `get_issue`'s arguments: the ticket by identifier, with its relations
-/// (what blocks it).
-pub fn get_issue_args(identifier: &str) -> Value {
-    json!({ "id": identifier, "includeRelations": true })
+/// The fields a listed ticket needs. Always named: Linear's default ones
+/// leave out `statusType` and `url`.
+fn row_fields() -> Value {
+    json!({
+        "identifier": true,
+        "title": true,
+        "url": true,
+        "status": true,
+        "statusType": true,
+        "assignee": true,
+        "labels": { "select": { "name": true, "color": true } },
+    })
 }
 
-/// `get_issue`'s arguments for only what blocks the ticket.
+/// `RetrieveEntities`' arguments: `fields` of the one `kind` with this id.
+fn retrieve_args(kind: &str, id: &str, fields: Value) -> Value {
+    json!({ "entities": [{ "type": kind, "id": id }], "selectByType": { kind: fields } })
+}
+
+/// `RetrieveEntities`' arguments for the ticket in full, by identifier, with
+/// its relations (what blocks it).
+pub fn ticket_args(identifier: &str) -> Value {
+    let mut fields = row_fields();
+    fields["description"] = json!(true);
+    fields["relations"] = json!(true);
+    retrieve_args("Issue", identifier, fields)
+}
+
+/// `RetrieveEntities`' arguments for only what blocks the ticket.
 pub fn relations_args(identifier: &str) -> Value {
-    json!({ "id": identifier, "fields": ["id", "relations"] })
+    retrieve_args("Issue", identifier, json!({ "relations": true }))
 }
 
-/// `get_user`'s arguments: the user by id.
-pub fn get_user_args(user_id: &str) -> Value {
-    json!({ "query": user_id })
-}
-
-/// `get_issue`'s arguments for a blocker: only what says whether it still
-/// blocks.
+/// `RetrieveEntities`' arguments for a blocker: only what says whether it
+/// still blocks.
 pub fn blocker_args(identifier: &str) -> Value {
-    json!({ "id": identifier, "fields": ["id", "title", "statusType"] })
+    retrieve_args("Issue", identifier, json!({ "identifier": true, "title": true, "statusType": true }))
 }
 
-/// `list_issues`'s arguments: by label and/or text, at most `limit`.
-pub fn list_issues_args(label: Option<&str>, query: Option<&str>, limit: u32) -> Value {
-    let mut args = Map::new();
-    if let Some(label) = label {
-        args.insert("label".into(), json!(label));
-    }
-    if let Some(query) = query {
-        args.insert("query".into(), json!(query));
-    }
-    args.insert("limit".into(), json!(limit));
-    Value::Object(args)
+/// `RetrieveEntities`' arguments for a user's photo.
+pub fn avatar_args(user_id: &str) -> Value {
+    retrieve_args("User", user_id, json!({ "avatarUrl": true }))
 }
 
-/// `list_issues`'s arguments for one team (its key, name or id).
-pub fn team_issues_args(team: &str, limit: u32) -> Value {
-    json!({ "team": team, "limit": limit })
+/// `ListIssues`' arguments: the tickets with `label` (its exact name, case
+/// included), last changed first, at most `limit` (Linear takes up to 50).
+pub fn label_issues_args(label: &str, limit: u32) -> Value {
+    json!({
+        "view": { "type": "All" },
+        "filter": { "labels": { "$any": [label] } },
+        "orderBy": "updatedAt",
+        "limit": limit,
+        "select": row_fields(),
+    })
+}
+
+/// `ListIssues`' arguments: the tickets of the team with Linear id
+/// `team_id` ([`parse_team_id`]), last changed first.
+pub fn team_issues_args(team_id: &str, limit: u32) -> Value {
+    json!({
+        "view": { "type": "Team", "teamId": team_id, "facet": "all" },
+        "orderBy": "updatedAt",
+        "limit": limit,
+        "select": row_fields(),
+    })
+}
+
+/// The longest search Linear takes, in characters.
+const QUERY_MAX: usize = 200;
+
+/// `SearchEntities`' arguments: tickets matching the text `query`.
+pub fn search_args(query: &str) -> Value {
+    let query: String = query.chars().take(QUERY_MAX).collect();
+    json!({ "entityType": "Issue", "queries": [query], "selectByType": { "Issue": row_fields() } })
+}
+
+/// `ListTeams`' arguments: the teams whose key or name contains `team`.
+pub fn teams_args(team: &str) -> Value {
+    json!({ "query": team, "limit": 50, "select": { "key": true, "name": true } })
+}
+
+/// The Linear id of the team whose key, else name, is `team` (in any case)
+/// in a [`teams_args`] result.
+pub fn parse_team_id(structured: Option<&Value>, text: &str, team: &str) -> Option<String> {
+    let value = result_json(structured, text)?;
+    let teams = value.get("teams")?.as_array()?;
+    let by = |field: &str| {
+        teams
+            .iter()
+            .find(|t| t.get(field).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(team)))
+    };
+    by("key").or_else(|| by("name"))?.get("id")?.as_str().map(str::to_string)
 }
 
 /// The team key a search may be (`MIN`, or `MIN-` while typing a number):
 /// one word of letters and digits starting with a letter, at most ten long.
-/// Linear answers an unknown team with no tickets.
 pub fn team_key(query: &str) -> Option<&str> {
     let key = query.strip_suffix('-').unwrap_or(query);
     (key.len() <= 10
@@ -153,39 +208,17 @@ pub fn as_identifier(query: &str) -> Option<String> {
     is_identifier(&joined).then(|| joined.to_ascii_uppercase())
 }
 
-/// `list_issue_labels`' arguments: at most `limit` of the workspace's labels.
-pub fn list_labels_args(limit: u32) -> Value {
-    json!({ "limit": limit })
+/// The color in a label, as `0xRRGGBB`; `None` when it isn't `#RRGGBB`.
+fn label_color(label: &Value) -> Option<(String, u32)> {
+    let name = label.get("name")?.as_str()?;
+    let hex = label.get("color")?.as_str()?.strip_prefix('#')?;
+    let color = (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()?;
+    Some((name.to_string(), color))
 }
 
-/// The label colors in a `list_issue_labels` result, as `0xRRGGBB` by label
-/// name. Labels without a `#RRGGBB` color are left out.
-pub fn parse_label_colors(structured: Option<&Value>, text: &str) -> Vec<(String, u32)> {
-    let Some(value) = result_json(structured, text) else {
-        return Vec::new();
-    };
-    let items = match &value {
-        Value::Array(items) => items.as_slice(),
-        Value::Object(map) => match map.get("labels").or_else(|| map.get("nodes")) {
-            Some(Value::Array(items)) => items.as_slice(),
-            _ => &[],
-        },
-        _ => &[],
-    };
-    items
-        .iter()
-        .filter_map(|label| {
-            let name = label.get("name")?.as_str()?;
-            let hex = label.get("color")?.as_str()?.strip_prefix('#')?;
-            let color = (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()?;
-            Some((name.to_string(), color))
-        })
-        .collect()
-}
-
-/// `save_comment`'s arguments: `body` on the ticket with Linear id `issue_id`.
-pub fn save_comment_args(issue_id: &str, body: &str) -> Value {
-    json!({ "issueId": issue_id, "body": body })
+/// `PostComment`'s arguments: `body` on the ticket with Linear id `issue_id`.
+pub fn comment_args(issue_id: &str, body: &str) -> Value {
+    json!({ "body": body, "target": { "type": "Issue", "id": issue_id } })
 }
 
 /// The tool result's JSON: its structured content, else its text parsed.
@@ -193,43 +226,41 @@ fn result_json(structured: Option<&Value>, text: &str) -> Option<Value> {
     structured.cloned().or_else(|| serde_json::from_str(text.trim()).ok())
 }
 
-/// One ticket from a `get_issue` result; `None` when it holds none.
+/// The one entity in a `RetrieveEntities` result; `None` when Linear knows
+/// none with that id (`{"entities": []}`, not an error).
+fn retrieved(structured: Option<&Value>, text: &str) -> Option<Value> {
+    result_json(structured, text)?.get("entities")?.get(0).cloned()
+}
+
+/// The ticket in a [`ticket_args`] or [`blocker_args`] result; `None` when
+/// it holds none.
 pub fn parse_ticket(structured: Option<&Value>, text: &str) -> Option<Ticket> {
+    ticket_of(&retrieved(structured, text)?)
+}
+
+/// The tickets in a `ListIssues` (`issues`) or `SearchEntities` (`results`)
+/// result; `None` when it is neither. Items without an identifier or title
+/// are left out.
+pub fn parse_tickets(structured: Option<&Value>, text: &str) -> Option<Vec<Ticket>> {
     let value = result_json(structured, text)?;
-    let value = value.get("issue").cloned().unwrap_or(value);
-    ticket_of(&value)
+    let items = value.get("issues").or_else(|| value.get("results"))?.as_array()?;
+    Some(items.iter().filter_map(ticket_of).collect())
 }
 
-/// The tickets in a `list_issues` result: an array, or one under `issues`
-/// or `nodes`, or one object. Items without an identifier or title are left
-/// out.
-pub fn parse_tickets(structured: Option<&Value>, text: &str) -> Vec<Ticket> {
-    let Some(value) = result_json(structured, text) else {
-        return Vec::new();
-    };
-    let items = match &value {
-        Value::Array(items) => items.clone(),
-        Value::Object(map) => match map.get("issues").or_else(|| map.get("nodes")) {
-            Some(Value::Array(items)) => items.clone(),
-            _ => vec![value.clone()],
-        },
-        _ => Vec::new(),
-    };
-    items.iter().filter_map(ticket_of).collect()
-}
-
-/// The tickets listed under `relations.blockedBy`.
+/// The tickets blocking this one, among its `relations`.
 fn blocked_by_of(value: &Value) -> Vec<Linked> {
-    let Some(items) = value.pointer("/relations/blockedBy").and_then(Value::as_array) else {
+    let Some(items) = value.get("relations").and_then(Value::as_array) else {
         return Vec::new();
     };
     items
         .iter()
-        .filter_map(|b| {
-            let id = b.get("identifier").or_else(|| b.get("id"))?.as_str()?;
+        .filter(|r| r.get("relationType").and_then(Value::as_str) == Some("blockedBy"))
+        .filter_map(|r| {
+            let issue = r.get("issue")?;
+            let id = issue.get("identifier")?.as_str()?;
             is_identifier(id).then(|| Linked {
                 identifier: id.to_string(),
-                title: b.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+                title: issue.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
             })
         })
         .collect()
@@ -237,13 +268,13 @@ fn blocked_by_of(value: &Value) -> Vec<Linked> {
 
 /// What blocks the ticket in a [`relations_args`] result.
 pub fn parse_blocked_by(structured: Option<&Value>, text: &str) -> Vec<Linked> {
-    result_json(structured, text).map(|v| blocked_by_of(&v)).unwrap_or_default()
+    retrieved(structured, text).map(|v| blocked_by_of(&v)).unwrap_or_default()
 }
 
-/// The user's photo in a `get_user` result: only an `https` URL on Linear's
+/// The user's photo in an [`avatar_args`] result: only an `https` URL on Linear's
 /// own hosts, the only ones the app's client reaches.
 pub fn parse_avatar_url(structured: Option<&Value>, text: &str) -> Option<String> {
-    let value = result_json(structured, text)?;
+    let value = retrieved(structured, text)?;
     let url = value.get("avatarUrl")?.as_str()?;
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split(['/', '?', '#']).next()?;
@@ -266,38 +297,23 @@ pub fn initials(name: &str) -> String {
 
 fn ticket_of(value: &Value) -> Option<Ticket> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
-    let named = |v: &Value| match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Object(_) => v.get("name").and_then(Value::as_str).map(str::to_string),
-        _ => None,
+    let labels = value.get("labels").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let within = |pointer: &str| {
+        value.pointer(pointer).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     };
-    let labels = match value.get("labels") {
-        Some(Value::Array(items)) => items.iter().filter_map(named).collect(),
-        Some(Value::Object(map)) => match map.get("nodes") {
-            Some(Value::Array(items)) => items.iter().filter_map(named).collect(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    // Linear's MCP server puts the identifier in `id` and its own id in
-    // `uuid`; the GraphQL shape has `identifier` and `id`.
-    let identifier = text("identifier")
-        .filter(|s| !s.is_empty())
-        .or_else(|| text("id").filter(|s| is_identifier(s)))?;
-    let own_id = text("uuid").filter(|s| !s.is_empty()).or_else(|| text("id"));
+    let identifier = text("identifier").filter(|s| !s.is_empty())?;
     Some(Ticket {
-        id: own_id.unwrap_or_else(|| identifier.clone()),
+        id: text("id").filter(|s| !s.is_empty())?,
         title: text("title").filter(|s| !s.is_empty())?,
         description: text("description").unwrap_or_default(),
         url: text("url").unwrap_or_default(),
-        labels,
-        state: value.get("state").or_else(|| value.get("status")).and_then(named),
+        labels: labels.iter().filter_map(|l| l.get("name")?.as_str().map(str::to_string)).collect(),
+        label_colors: labels.iter().filter_map(label_color).collect(),
+        state: text("status"),
         state_type: text("statusType"),
         blocked_by: blocked_by_of(value),
-        assignee: value.get("assignee").and_then(named).filter(|s| !s.is_empty()),
-        assignee_id: text("assigneeId")
-            .or_else(|| value.pointer("/assignee/id").and_then(Value::as_str).map(str::to_string))
-            .filter(|s| !s.is_empty()),
+        assignee: within("/assignee/name"),
+        assignee_id: within("/assignee/id"),
         identifier,
     })
 }
@@ -398,55 +414,86 @@ mod tests {
         assert!(!is_identifier(" ENG-1"));
     }
 
+    /// The arguments as Linear's MCP server took them (Dec 23, 2026).
     #[test]
     fn args_shapes() {
-        assert_eq!(Tool::GetIssue.name(), "get_issue");
-        assert_eq!(Tool::ListIssues.name(), "list_issues");
-        assert_eq!(Tool::SaveComment.name(), "save_comment");
-        assert_eq!(get_issue_args("ENG-1"), json!({"id": "ENG-1", "includeRelations": true}));
-        assert_eq!(list_issues_args(None, None, 25), json!({"limit": 25}));
+        let row = json!({"identifier": true, "title": true, "url": true, "status": true, "statusType": true,
+            "assignee": true, "labels": {"select": {"name": true, "color": true}}});
         assert_eq!(
-            list_issues_args(Some("factory"), Some("login"), 10),
-            json!({"label": "factory", "query": "login", "limit": 10})
+            label_issues_args("factory", 50),
+            json!({"view": {"type": "All"}, "filter": {"labels": {"$any": ["factory"]}},
+                "orderBy": "updatedAt", "limit": 50, "select": row})
         );
         assert_eq!(
-            save_comment_args("uuid-1", "hi"),
-            json!({"issueId": "uuid-1", "body": "hi"})
+            team_issues_args("t1", 50),
+            json!({"view": {"type": "Team", "teamId": "t1", "facet": "all"},
+                "orderBy": "updatedAt", "limit": 50, "select": row})
+        );
+        assert_eq!(
+            search_args("diff viewer"),
+            json!({"entityType": "Issue", "queries": ["diff viewer"], "selectByType": {"Issue": row}})
+        );
+        // Linear refuses a search over 200 characters.
+        assert_eq!(search_args(&"é".repeat(300))["queries"][0].as_str().unwrap().chars().count(), 200);
+        let mut full = row.clone();
+        full["description"] = json!(true);
+        full["relations"] = json!(true);
+        assert_eq!(
+            ticket_args("OO-10"),
+            json!({"entities": [{"type": "Issue", "id": "OO-10"}], "selectByType": {"Issue": full}})
+        );
+        assert_eq!(
+            relations_args("OO-10"),
+            json!({"entities": [{"type": "Issue", "id": "OO-10"}], "selectByType": {"Issue": {"relations": true}}})
+        );
+        assert_eq!(
+            comment_args("uuid-1", "hi"),
+            json!({"body": "hi", "target": {"type": "Issue", "id": "uuid-1"}})
         );
     }
 
+    /// What `ListIssues` and `SearchEntities` answer (Dec 23, 2026).
     #[test]
-    fn parses_linear_shapes() {
-        let list = json!({"issues": [
-            {"id": "u1", "identifier": "ENG-1", "title": "One", "url": "https://linear.app/x/issue/ENG-1",
-             "labels": [{"name": "factory"}, "bug"], "state": {"name": "Todo"}},
-            {"id": "u2", "identifier": "ENG-2", "title": "Two", "labels": {"nodes": [{"name": "factory"}]},
-             "status": "In Progress", "description": "body"},
-            {"id": "u3", "title": "No identifier"}
-        ]});
-        let tickets = parse_tickets(None, &list.to_string());
-        assert_eq!(tickets.len(), 2);
-        assert_eq!(tickets[0].identifier, "ENG-1");
-        assert_eq!(tickets[0].labels, ["factory", "bug"]);
-        assert_eq!(tickets[0].state.as_deref(), Some("Todo"));
-        assert_eq!(tickets[1].labels, ["factory"]);
-        assert_eq!(tickets[1].state.as_deref(), Some("In Progress"));
-        assert_eq!(tickets[1].description, "body");
-        // A bare array, and `nodes`.
-        let bare = json!([{"identifier": "A-1", "title": "a"}]);
-        assert_eq!(parse_tickets(None, &bare.to_string()).len(), 1);
-        let nodes = json!({"nodes": [{"identifier": "A-1", "title": "a"}]});
-        assert_eq!(parse_tickets(None, &nodes.to_string()).len(), 1);
-        // One object.
-        let one = json!({"id": "u9", "identifier": "ENG-9", "title": "Nine", "description": "d"});
-        let ticket = parse_ticket(None, &one.to_string()).expect("a ticket");
-        assert_eq!((ticket.id.as_str(), ticket.title.as_str()), ("u9", "Nine"));
+    fn parses_listed_and_found_tickets() {
+        let row = json!({"id": "80dbcf4a-0699-4505-9589-29c1af3b1738",
+            "url": "https://linear.app/acme/issue/OO-10/polish-diff-viewer", "title": "Polish diff viewer",
+            "identifier": "OO-10", "status": "Done", "statusType": "completed",
+            "assignee": {"id": "user-1", "name": "Ada Lovelace"},
+            "labels": [{"id": "l1", "name": "factory", "color": "#eb5757"}, {"id": "l2", "name": "Bad", "color": "red"}]});
+        let list = json!({"generatedFilter": "{}", "page": {"offset": 0, "count": 2, "hasMore": false},
+            "issues": [row, {"id": "u3", "title": "No identifier"}]});
+        let found = json!({"results": [row]});
+        for text in [list.to_string(), found.to_string()] {
+            let tickets = parse_tickets(None, &text).expect("a list");
+            assert_eq!(tickets.len(), 1, "{tickets:?}");
+            let t = &tickets[0];
+            assert_eq!((t.identifier.as_str(), t.id.as_str()), ("OO-10", "80dbcf4a-0699-4505-9589-29c1af3b1738"));
+            assert_eq!(t.labels, ["factory", "Bad"]);
+            // Only `#RRGGBB` colors.
+            assert_eq!(t.label_colors, [("factory".to_string(), 0xEB5757)]);
+            assert_eq!((t.state.as_deref(), t.state_type.as_deref()), (Some("Done"), Some("completed")));
+            assert_eq!((t.assignee.as_deref(), t.assignee_id.as_deref()), (Some("Ada Lovelace"), Some("user-1")));
+        }
         // Structured content wins over the text.
-        let structured = json!({"identifier": "S-1", "title": "structured"});
-        assert_eq!(parse_ticket(Some(&structured), &one.to_string()).unwrap().identifier, "S-1");
-        // Text that isn't JSON: nothing.
-        assert_eq!(parse_ticket(None, "Issue ENG-9: Nine"), None);
-        assert!(parse_tickets(None, "no issues").is_empty());
+        assert_eq!(parse_tickets(Some(&json!({"issues": []})), &found.to_string()), Some(vec![]));
+        // Another shape is not "no tickets".
+        assert_eq!(parse_tickets(None, "no issues"), None);
+        assert_eq!(parse_tickets(None, &json!({"tickets": []}).to_string()), None);
+    }
+
+    /// A team is found by its exact key first, then its name.
+    #[test]
+    fn team_ids() {
+        assert_eq!(teams_args("min"), json!({"query": "min", "limit": 50, "select": {"key": true, "name": true}}));
+        let text = json!({"totalCount": 3, "teams": [
+            {"id": "t1", "name": "MIN", "key": "ADM"},
+            {"id": "t2", "name": "MinMaxing", "key": "MIN"},
+            {"id": "t3", "name": "Mining", "key": "MINE"}
+        ]})
+        .to_string();
+        assert_eq!(parse_team_id(None, &text, "min").as_deref(), Some("t2"));
+        assert_eq!(parse_team_id(None, &text, "minmaxing").as_deref(), Some("t2"));
+        assert_eq!(parse_team_id(None, &text, "mi"), None);
     }
 
     #[test]
@@ -461,84 +508,51 @@ mod tests {
         assert_eq!(team_key("fix login"), None);
         assert_eq!(team_key("MIN-5"), None);
         assert_eq!(team_key("averyveryverylongword"), None);
-        assert_eq!(team_issues_args("MIN", 25), json!({"team": "MIN", "limit": 25}));
     }
 
-    /// `list_issue_labels`' reply (Dec 2026): names with `#RRGGBB` colors.
+    /// `RetrieveEntities` on a ticket (Dec 23, 2026): relations are one list,
+    /// each with its type; an unknown ticket is an empty answer.
     #[test]
-    fn label_colors() {
-        assert_eq!(Tool::ListIssueLabels.name(), "list_issue_labels");
-        assert_eq!(list_labels_args(250), json!({"limit": 250}));
-        let text = json!({"labels": [
-            {"id": "l1", "name": "Bug", "color": "#EB5757"},
-            {"id": "l2", "name": "Feature", "color": "#bb87fc"},
-            {"id": "l3", "name": "No color"},
-            {"id": "l4", "name": "Bad", "color": "red"}
-        ], "hasNextPage": false})
+    fn retrieved_tickets_and_blockers() {
+        let text = json!({"entities": [{"id": "u5", "type": "Issue", "title": "Five", "identifier": "MIN-5",
+            "description": "body", "statusType": "backlog", "labels": [], "entityName": "Issue",
+            "relations": [
+                {"relationType": "blockedBy", "direction": "inbound", "issue": {"id": "u6", "title": "Test 2", "identifier": "MIN-6"}},
+                {"relationType": "blocks", "direction": "outbound", "issue": {"id": "u7", "title": "Seven", "identifier": "MIN-7"}}
+            ]}]})
         .to_string();
-        assert_eq!(
-            parse_label_colors(None, &text),
-            [("Bug".to_string(), 0xEB5757), ("Feature".to_string(), 0xBB87FC)]
-        );
-        assert!(parse_label_colors(None, "not json").is_empty());
-    }
-
-    /// `get_issue` with relations (Dec 2026): blockers by identifier and
-    /// title, without their state; a blocker's state is fetched on its own.
-    #[test]
-    fn blockers() {
-        assert_eq!(get_issue_args("MIN-5"), json!({"id": "MIN-5", "includeRelations": true}));
-        assert_eq!(
-            blocker_args("MIN-6"),
-            json!({"id": "MIN-6", "fields": ["id", "title", "statusType"]})
-        );
-        let text = json!({"id": "MIN-5", "uuid": "u5", "title": "Five", "status": "Backlog", "statusType": "backlog",
-            "relations": {"blocks": [], "blockedBy": [{"id": "MIN-6", "title": "Test 2"}], "relatedTo": [], "duplicateOf": null}})
-        .to_string();
+        let blocker = [Linked { identifier: "MIN-6".into(), title: "Test 2".into() }];
         let t = parse_ticket(None, &text).expect("a ticket");
-        assert_eq!(t.blocked_by, [Linked { identifier: "MIN-6".into(), title: "Test 2".into() }]);
-        assert_eq!(t.state_type.as_deref(), Some("backlog"));
-        let blocker = parse_ticket(None, &json!({"id": "MIN-6", "title": "Test 2", "statusType": "completed"}).to_string()).unwrap();
-        assert!(blocker.blocked_by.is_empty());
-        assert!(is_closed(blocker.state_type.as_deref()));
+        assert_eq!((t.id.as_str(), t.description.as_str()), ("u5", "body"));
+        assert_eq!(t.blocked_by, blocker);
+        assert_eq!((t.assignee, t.assignee_id), (None, None));
+        assert_eq!(parse_blocked_by(None, &text), blocker);
+        let none = json!({"entities": []}).to_string();
+        assert_eq!(parse_ticket(None, &none), None);
+        assert!(parse_blocked_by(None, &none).is_empty());
+        assert_eq!(parse_ticket(None, "Issue ENG-9: Nine"), None);
+
+        assert!(is_closed(Some("completed")));
         assert!(is_closed(Some("canceled")));
         assert!(is_closed(Some("duplicate")));
         assert!(!is_closed(Some("started")));
         assert!(!is_closed(None));
     }
 
-
-    /// Dec 2026: `list_issues` gives the assignee's name as a string with its
-    /// id beside it; `get_user` has the photo on `public.linear.app`;
-    /// `get_issue` with `fields: [id, relations]` only what blocks it.
     #[test]
-    fn assignees_avatars_and_relations() {
-        let text = json!({"issues": [
-            {"id": "MIN-5", "title": "Five", "assignee": "Ada Lovelace", "assigneeId": "user-1"},
-            {"id": "MIN-6", "title": "Six", "assignee": null, "assigneeId": null},
-            {"id": "MIN-7", "title": "Seven", "assignee": {"id": "user-2", "name": "Grace Hopper"}}
-        ]})
-        .to_string();
-        let tickets = parse_tickets(None, &text);
-        let who = |t: &Ticket| (t.assignee.clone(), t.assignee_id.clone());
-        assert_eq!(who(&tickets[0]), (Some("Ada Lovelace".into()), Some("user-1".into())));
-        assert_eq!(who(&tickets[1]), (None, None));
-        assert_eq!(who(&tickets[2]), (Some("Grace Hopper".into()), Some("user-2".into())));
-
-        assert_eq!(get_user_args("user-1"), json!({"query": "user-1"}));
-        let user = |url: &str| json!({"id": "user-1", "name": "Ada", "avatarUrl": url}).to_string();
-        let ok = "https://public.linear.app/abc/avatar.png";
+    fn avatars() {
+        assert_eq!(
+            avatar_args("user-1"),
+            json!({"entities": [{"type": "User", "id": "user-1"}], "selectByType": {"User": {"avatarUrl": true}}})
+        );
+        let user = |url: &str| json!({"entities": [{"id": "user-1", "type": "User", "avatarUrl": url}]}).to_string();
+        let ok = "https://public.linear.app/abc/avatar";
         assert_eq!(parse_avatar_url(None, &user(ok)).as_deref(), Some(ok));
         // Only Linear's own https hosts: the app's client reaches nothing else.
         assert_eq!(parse_avatar_url(None, &user("http://public.linear.app/a.png")), None);
         assert_eq!(parse_avatar_url(None, &user("https://evil.example/a.png")), None);
         assert_eq!(parse_avatar_url(None, &user("https://linear.app.evil.com/a.png")), None);
-        assert_eq!(parse_avatar_url(None, &json!({"id": "user-1"}).to_string()), None);
-
-        assert_eq!(relations_args("MIN-5"), json!({"id": "MIN-5", "fields": ["id", "relations"]}));
-        let relations = json!({"id": "MIN-5", "relations": {"blocks": [], "blockedBy": [{"id": "MIN-6", "title": "Test 2"}]}}).to_string();
-        assert_eq!(parse_blocked_by(None, &relations), [Linked { identifier: "MIN-6".into(), title: "Test 2".into() }]);
-        assert!(parse_blocked_by(None, "nope").is_empty());
+        assert_eq!(parse_avatar_url(None, &json!({"entities": [{"id": "user-1"}]}).to_string()), None);
     }
 
     #[test]
@@ -562,30 +576,6 @@ mod tests {
         assert_eq!(as_identifier("version 2"), Some("VERSION-2".to_string()));
     }
 
-    /// What Linear's MCP server actually answers (Dec 2026): `id` is the
-    /// identifier, `uuid` Linear's own id, `status` and `labels` plain strings,
-    /// all as text JSON under `issues`.
-    #[test]
-    fn parses_linear_mcp_list_issues() {
-        let text = json!({"issues": [
-            {"id": "MIN-5", "uuid": "0b1c2d3e-0000-4000-8000-000000000005", "title": "Five",
-             "description": "body", "url": "https://linear.app/min/issue/MIN-5/five",
-             "status": "Backlog", "statusType": "backlog", "labels": ["Bug", "factory"]}
-        ], "hasNextPage": false})
-        .to_string();
-        let tickets = parse_tickets(None, &text);
-        assert_eq!(tickets.len(), 1, "{tickets:?}");
-        let t = &tickets[0];
-        assert_eq!(t.identifier, "MIN-5");
-        assert_eq!(t.id, "0b1c2d3e-0000-4000-8000-000000000005");
-        assert_eq!(t.labels, ["Bug", "factory"]);
-        assert_eq!(t.state.as_deref(), Some("Backlog"));
-        // get_issue answers one such object.
-        let one = json!({"id": "MIN-5", "uuid": "u-5", "title": "Five"}).to_string();
-        let t = parse_ticket(None, &one).expect("a ticket");
-        assert_eq!((t.identifier.as_str(), t.id.as_str()), ("MIN-5", "u-5"));
-    }
-
     fn ticket(description: &str) -> Ticket {
         Ticket {
             id: "u1".into(),
@@ -594,6 +584,7 @@ mod tests {
             description: description.into(),
             url: "https://linear.app/acme/issue/ENG-123".into(),
             labels: vec![],
+            label_colors: vec![],
             state: None,
             state_type: None,
             blocked_by: vec![],
