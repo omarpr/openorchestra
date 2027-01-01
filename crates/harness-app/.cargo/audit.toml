@@ -9,7 +9,7 @@
 # dependency of ours, and none has a fixed upgrade reachable from here.
 #
 # VALID ONLY FOR zed rev 53049128656d3c46bf910399794d78b2ae83c10e (tag v1.32.0),
-# re-verified 2026-12-11. A pin bump rewrites Cargo.lock, which re-triggers the
+# re-verified 2027-01-01. A pin bump rewrites Cargo.lock, which re-triggers the
 # workflow — re-verify the reachability notes below at that point rather than
 # carrying them forward blindly. Advisories NOT listed here still fail the job.
 

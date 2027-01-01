@@ -3,13 +3,7 @@ allowBuilds:
   esbuild: true
 overrides:
   # workbox-build 7.4.1 (latest) still asks for glob ^11, which carries
-  # GHSA advisories fixed in glob 14.0.2+ (and its minimatch 11.0.1+).
-  # Build-time only; `pnpm build` exercises it via vite-plugin-pwa's
+  # GHSA advisories fixed by glob 15.0.14 and the minimatch 11.0.25+ it
+  # brings. Build-time only; `pnpm build` exercises it via vite-plugin-pwa's
   # precache globbing. Drop this once workbox-build moves past glob 11.
-  "workbox-build>glob": "14.0.6"
-  # @tailwindcss/oxide 4.1.8 asks for tar ^7, which carries
-  # GHSA-25mm-r35j-6hgm (fixed in tar 8.0.0). Install-time only: oxide's
-  # postinstall extracts a fallback binary with tar's async `extract`, which
-  # tar 8 still exports. Drop this once tailwind moves past 4.1.x (oxide 4.3
-  # no longer depends on tar).
-  "@tailwindcss/oxide>tar": "8.0.4"
+  "workbox-build>glob": "15.0.20"

@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- The app's and the phone client's other libraries are updated to newer compatible releases.
+
 ### Fixed
 
 - On Windows, an agent status file that is part of the checkout is no longer read for a moment when it's replaced at the same time. The app ignores those files, but could briefly show the old status.
@@ -19,6 +23,9 @@ Unreleased is empty.
 ### Security
 
 - The phone client's test tools (jsdom) are updated from 26.1.0 to 31.3.0, which moves their HTML parser (parse5) from 7.3.0 to 8.1.1 for GHSA-wp8c-jm64-5g84. The affected parser only ran in tests and was never part of the app or the phone client.
+- The local web server library inside the Zed editor code (tiny_http) is updated from 0.12.0 to 0.12.2 for RUSTSEC-2026-0729 and RUSTSEC-2026-0730.
+- On Linux builds, the libraries that talk to the desktop over D-Bus (zbus and zvariant) are updated for RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741 and RUSTSEC-2026-0752. The macOS and Windows apps don't include them.
+- The tool that lists the phone client's offline files (glob, with minimatch) is updated from 14.0.6 to 15.0.20 for seven advisories. It only ran while building and was never part of the phone client.
 
 ## 1.13.3 - 2026-12-23
 
