@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.13.4 - 2027-01-01
+
 ### Changed
 
 - The app's and the phone client's other libraries are updated to newer compatible releases.

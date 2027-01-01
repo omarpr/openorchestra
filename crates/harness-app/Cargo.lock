@@ -4247,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "harness-app"
-version = "1.13.3"
+version = "1.13.4"
 dependencies = [
  "a2a-broker",
  "agent-runtime",
